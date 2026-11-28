@@ -31,20 +31,20 @@ SELECTIONS = "/var/lib/zog/compiler-runtime/selections"
 ROOT_CONTROL_BUILD_STATE = "/var/lib/zog/build-resources"
 COMPONENTS = frozenset({"root-control", "box-control", "image-build"})
 # Actual clean Git checkout SHA256 inventories measured by the exact-revision
-# CI #46078519403 on 2026-11-27. These are source bytes, NOT installed module/RECORD hashes.
+# CI #46197809556 on 2026-11-28. These are source bytes, NOT installed module/RECORD hashes.
 # Each new candidate requires an explicit reviewed source change to these pins.
 SELECTED_SOURCES = {
     "root-control": {
-        "revision": "35fc1ea8969c97a00cdb4b3c18ecb47bf1f83bbb",
-        "source_tree_sha256": "ede1ddd9c1c23c8e385d4e118f973105925f400a21440dae17d9eb7919b1f672",
+        "revision": "4d1e3c0e18f9474f328d13fadb0688d8a63898a4",
+        "source_tree_sha256": "8c999bb95c95386fe1285524b62aa3212b90b85efae4c71006b5edcf635c847d",
     },
     "box-control": {
         "revision": "b5903779e72ea852a125a268dcd35189339dc4ae",
         "source_tree_sha256": "46e0b09fe35a0aff54e5bcf49e4f855b6091705e14723b39df63137b392b5380",
     },
     "image-build": {
-        "revision": "d42703b9e4f7aedce2b9959aab855485add2795a",
-        "source_tree_sha256": "580f478d12858f8cef083736169da61f319f65e7ed4014455328a678c4b3eaaf",
+        "revision": "3451012aa81f0630b2326035613f2e55df0a2c7d",
+        "source_tree_sha256": "34fbf6cd6b83a3139ea15b4bb65bbfb10d5ed1e0180a55ab2cd7d80f5be27f4e",
     },
 }
 MODULE_PATH_SUFFIXES = {

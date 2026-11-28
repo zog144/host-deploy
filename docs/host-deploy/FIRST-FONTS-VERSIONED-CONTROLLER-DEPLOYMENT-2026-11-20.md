@@ -520,3 +520,16 @@ The current schema-5 existing Project is not dependent on historical schema-4
 migration provenance. This is a compiler deployment-verifier change only,
 not a Gateway admission change. No R5 replay, SSM submission, service switch,
 or compilation is authorized.
+
+
+## November 28 — privileged forget recovery successor (task #21)
+
+This draft successor is stacked on exact accepted verifier PR #35 `7aa80b41b5a7698a455e42f24114b04202c53f3b`. The preceding installer PR #52 `ca169ef5` and verifier pins remain historical; do not rehash or overwrite any prior approved selection. Box-control independently accepted the corrected root pair in [review #6100269600](https://github.com/zog144/box-control/pull/21#pullrequestreview-6100269600). Boot A PR #30 exact candidate `3451012aa81f0630b2326035613f2e55df0a2c7d` selects that pair; [source CI #46197698568](https://github.com/zog144/image-build/actions/runs/46197698568) passed on 3.12/3.13. No native authorization follows.
+
+| Role | Git revision | Tracked-source SHA-256 |
+|---|---|---|
+| root-control | `4d1e3c0e18f9474f328d13fadb0688d8a63898a4` | `8c999bb95c95386fe1285524b62aa3212b90b85efae4c71006b5edcf635c847d` |
+| box-control | `b5903779e72ea852a125a268dcd35189339dc4ae` | `46e0b09fe35a0aff54e5bcf49e4f855b6091705e14723b39df63137b392b5380` |
+| image-build Boot A | `3451012aa81f0630b2326035613f2e55df0a2c7d` | `34fbf6cd6b83a3139ea15b4bb65bbfb10d5ed1e0180a55ab2cd7d80f5be27f4e` |
+
+Controller preflight [#46197693432](https://github.com/zog144/host-deploy/actions/runs/46197693432) passed both Python jobs and proved the preceding verifier rejects a partial repin. Exact full tuple inventory measured in [#46197809556](https://github.com/zog144/host-deploy/actions/runs/46197809556), deliberately rejected against previous immutable pins before this repin. Successor CI verifies selected source closure, seven nonempty substitutions of old root/producer or earlier incompatible box, actual checked out trees, and root-owned disposable installed module/RECORD/tree fixture. The immediately preceding box revision is identical; it cannot be distinguished from itself. Producer adapter may also be byte-identical; source and complete approved runtime inventory, not a single critical module, distinguish source revisions. Prior issuer, service, rollback and native admission checks unchanged. Full exact-head CI and separate host-install source review required before adoption. Work must use fresh release/actual selected installed-byte approval, actual Project DAC, systemd252/0:0 and recovery evidence; no R5 or #63 replay, SSM or native compiler execution.

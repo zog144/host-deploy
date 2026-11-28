@@ -106,6 +106,14 @@ jobs:
                     + " sha256:" + observed["source_tree_sha256"], flush=True)
           if measured != SELECTED_SOURCES:
               raise SystemExit("selected source tuple differs from reviewed pins")
+          producer = json.loads((Path("companions/image-build") / "project/host/boot-a-inherited-peer-v2-source-selection.json").read_text())
+          assert producer["root_control"]["revision"] == revisions["root-control"]
+          assert producer["required_root_successor"]["revision"] == revisions["root-control"]
+          assert producer["box_control"]["revision"] == revisions["box-control"]
+          assert producer["execution_contract"] == "zog-build-inherited-peer-v2"
+          assert producer["native_dispatch_enabled"] is False
+          assert producer["legacy_operations_replayable"] is False
+          print("ZOG_BOOT_A_SUCCESSOR_CLOSURE_PASS", flush=True)
           PY
       - name: Source-only regression and compile
         run: |
