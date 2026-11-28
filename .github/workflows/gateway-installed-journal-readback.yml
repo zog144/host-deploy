@@ -1,0 +1,121 @@
+name: Installed Gateway journal reader under disposable systemd
+on:
+  push:
+    branches: [regular/gateway-installed-journal-readback-20261128]
+  pull_request:
+    paths:
+      - tools/gateway_installed_journal_readback.py
+      - .github/workflows/gateway-installed-journal-readback.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  installed-service:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/root-control
+          ref: 4d1e3c0e18f9474f328d13fadb0688d8a63898a4
+          path: companions/root-control
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/box-control
+          ref: b5903779e72ea852a125a268dcd35189339dc4ae
+          path: companions/box-control
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/image-build
+          ref: 50698663f3ffc7058c85748a455df1531cfd0355
+          path: companions/image-build
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/host-install
+          ref: d825240aeb42c655d1a29b4576c16d01d867415e
+          path: companions/host-install
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build and install normal component wheels into a new isolated runtime
+        run: |
+          set -eu
+          python -m pip wheel --no-deps -w "$RUNNER_TEMP/gateway-wheels" . ./companions/root-control ./companions/box-control/box-control ./companions/image-build ./companions/host-install
+          test ! -e /opt/zog-gateway-journal-fixture
+          sudo "$(command -v python)" -m venv /opt/zog-gateway-journal-fixture
+          sudo /opt/zog-gateway-journal-fixture/bin/python -m pip install "$RUNNER_TEMP"/gateway-wheels/*.whl
+          sudo /opt/zog-gateway-journal-fixture/bin/python -m pip check
+          sudo install -o root -g root -m 0644 tools/gateway_installed_journal_readback.py /opt/zog-gateway-journal-fixture/probe.py
+          git -C companions/root-control rev-parse HEAD
+          test "$(git -C companions/root-control hash-object src/zog/root_control/task_c_trusted_host.py)" = de63bac2261d639eb9f1177ef92651bbd3fcb750
+      - name: Seed one synthetic event using the installed protected journal (no cloud)
+        run: |
+          set -eu
+          test ! -e /var/lib/zog-task-c
+          test ! -e /var/lib/host-deploy-gateway
+          sudo /opt/zog-gateway-journal-fixture/bin/python -I - <<'PY'
+          from pathlib import Path
+          from zog.host_install.task_c_journal_directory import ensure_operations
+          from zog.root_control.task_c_trusted_host import LocalTaskCJournal
+          ensure_operations(Path("/"))
+          class FixtureSender:
+              def submit_command(self, script, *, seconds):
+                  assert script == "synthetic-no-execution" and seconds == 1
+                  return "fixture-command-31"
+          j = LocalTaskCJournal()
+          try:
+              j.submit_once(operation_id="a"*32, request_sha256="b"*64,
+                  script="synthetic-no-execution", seconds=1,
+                  target={"instance_id":"i-12345678","region":"us-east-1","account_id":"000000000000"},
+                  sender=FixtureSender())
+          finally:
+              j.close()
+          PY
+          sudo sh -c 'sha256sum /var/lib/zog-task-c/operations/*.json > /tmp/zog-gateway-fixture-before'
+      - name: Run read-only probe under copied installer service restrictions
+        run: |
+          set -eu
+          test "$(cat /proc/1/comm)" = systemd
+          systemctl --version | head -1
+          sudo /opt/zog-gateway-journal-fixture/bin/python -I - <<'PY'
+          from pathlib import Path
+          import importlib.resources
+          unit = importlib.resources.files("zog.host_install").joinpath("systemd/task-c-local/zog-task-c-gateway.service").read_text()
+          assert "ProtectHome=yes" in unit and "ProtectSystem=strict" in unit
+          assert "ReadWritePaths=/var/lib/host-deploy-gateway /var/lib/zog-task-c/operations" in unit
+          assert "CapabilityBoundingSet=" in unit and "NoNewPrivileges=yes" in unit
+          assert not any(line.strip() == "[Install]" for line in unit.splitlines())
+          # Fixture is a separate one-shot, not an activation of the Gateway worker.
+          # Preserve the service hardening; no production environment file or cloud.
+          lines = []
+          for line in unit.splitlines():
+              if line.startswith("ExecStart="):
+                  line = "ExecStart=/opt/zog-gateway-journal-fixture/bin/python /opt/zog-gateway-journal-fixture/probe.py --prefix /opt/zog-gateway-journal-fixture --operation " + "a"*32 + " --request-sha256 " + "b"*64 + " --command-id fixture-command-31 --journal-blob de63bac2261d639eb9f1177ef92651bbd3fcb750"
+              elif line.startswith("EnvironmentFile=") or line.startswith("RestartSec="):
+                  continue
+              elif line == "Type=simple":
+                  line = "Type=oneshot"
+              elif line.startswith("Restart="):
+                  line = "Restart=no"
+              lines.append(line)
+          lines.extend(["PrivateNetwork=yes", "RemainAfterExit=yes"])
+          dest = Path("/run/systemd/system/zog-gateway-journal-fixture.service")
+          with dest.open("x") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+          sudo systemctl daemon-reload
+          sudo systemctl start zog-gateway-journal-fixture.service
+          sudo systemctl show zog-gateway-journal-fixture.service -p Result -p ExecMainStatus -p User -p Group -p NoNewPrivileges -p ProtectHome -p ProtectSystem -p PrivateNetwork -p ReadWritePaths
+          sudo journalctl -u zog-gateway-journal-fixture.service --no-pager -o cat | grep '^ZOG_GATEWAY_INSTALLED_JOURNAL_READBACK_V1 '
+          sudo sha256sum --check /tmp/zog-gateway-fixture-before
+          test "$(sudo find /var/lib/zog-task-c/operations -maxdepth 1 -name '*.json' | wc -l)" = 2
+      - name: Report fixture diagnostics
+        if: always()
+        run: sudo journalctl -u zog-gateway-journal-fixture.service --no-pager -n 40 || true
