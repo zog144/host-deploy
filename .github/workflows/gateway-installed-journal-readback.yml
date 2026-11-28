@@ -91,7 +91,7 @@ jobs:
           assert "ProtectHome=yes" in unit and "ProtectSystem=strict" in unit
           assert "ReadWritePaths=/var/lib/host-deploy-gateway /var/lib/zog-task-c/operations" in unit
           assert "CapabilityBoundingSet=" in unit and "NoNewPrivileges=yes" in unit
-          assert "[Install]" not in unit
+          assert not any(line.strip() == "[Install]" for line in unit.splitlines())
           # Fixture is a separate one-shot, not an activation of the Gateway worker.
           # Preserve the service hardening; no production environment file or cloud.
           lines = []
