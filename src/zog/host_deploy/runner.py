@@ -67,6 +67,7 @@ class Host:
         )
         check = "expected = " + repr(expected) + "\n" + r'''
 import json, os, stat
+# Protected /var/lib/host-deploy/ownership.json, opened relative to verified directories.
 
 def require(ok, message):
     if not ok:
