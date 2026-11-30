@@ -153,10 +153,14 @@ def workspace_lifetime(root, workspace, config):
     if not isinstance(specification, dict):
         raise ValueError('Launch checkpoint lacks the Host lifetime specification')
     request = evidence.get('request')
-    if not isinstance(request, dict) or not re.fullmatch(r'[0-9a-f]{32}', str(request.get('ClientToken', ''))):
+    if (not isinstance(request, dict) or not isinstance(request.get('ClientToken'), str)
+            or not re.fullmatch(r'[0-9a-f]{32}', request['ClientToken'])):
         raise ValueError('Launch checkpoint lacks original request or ClientToken')
     if set(evidence) != {'schema','phase','account_id','instance_id','specification','request'}:
         raise ValueError('Unexpected original launch checkpoint fields')
+    if any(not isinstance(specification.get(key), str) or not specification[key].strip()
+           for key in ('image_id','instance_type','subnet_id','security_group_id','instance_profile','root_device')):
+        raise ValueError('Invalid original launch specification identity fields')
     try:
         expected = make_request(workspace, specification, request['ClientToken'])
     except (KeyError, TypeError, ValueError, AttributeError) as error:
@@ -270,6 +274,14 @@ def verify_host_lifetime(workspace, config, host, lifetime, limit, timeout, requ
 
 
 def submit(directory,name,source,recipe,transfer='ssm'):
+    """Submit a fresh job or observe an already fenced submission.
+
+    A prepared record may retry the same inputs, Host and transfer route only
+    after a fresh lifetime preflight. Failed or interrupted transfers can leave
+    remote files and S3 objects; this API neither deletes them nor changes
+    their custody. Once submitting is durable, even not_submitted/inactive
+    observations or final admission refusal do not permit another send.
+    """
     validate(recipe)
     source=Path(source).resolve()
     if not source.is_file(): raise ValueError('Source ZIP is required')

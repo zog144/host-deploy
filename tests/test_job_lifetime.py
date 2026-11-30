@@ -464,3 +464,51 @@ def test_real_generated_ownership_guard(tmp_path,monkeypatch,defect):
         else:
             with pytest.raises((RuntimeError,OSError)):
                 exec(code,{})
+
+
+@pytest.mark.parametrize('transfer',['ssm','s3'])
+def test_post_transfer_hold_retry_retains_prepared_identity(fixture,transfer):
+    launch(fixture)
+    fixture.probe_results=['ZOG_JOB_LIFETIME_OK',RuntimeError('budget exhausted')]
+    with pytest.raises(RuntimeError,match='budget exhausted'):
+        submit(fixture,transfer)
+    path=fixture.root/'jobs/test.json'
+    prior=json.loads(path.read_text())
+    assert prior['phase']=='prepared'
+    assert prior.get('dispatch_command_id') is None
+    fixture.calls.clear()
+    fixture.probe_results=['ZOG_JOB_LIFETIME_OK']*2
+    with pytest.raises(ValueError,match='different inputs or host'):
+        submit(fixture,'s3' if transfer=='ssm' else 'ssm')
+    assert fixture.calls==[]
+    result=submit(fixture,transfer)
+    assert result['job_id']==prior['job_id']
+    assert fixture.calls.index('lifetime')<fixture.calls.index('mkdir')
+    assert result['phase']=='submitted'
+
+
+def test_generated_status_binds_job_unit_and_remote_fence(tmp_path,monkeypatch):
+    root=tmp_path/'job';root.mkdir()
+    identity='a'*32
+    unit='host-deploy-job-'+identity+'.service'
+    record={'remote_directory':str(root),'unit':unit,'job_id':identity}
+    save(root/'dispatch.json',{'job_id':identity,'state':'submitted'})
+    save(root/'status.json',{'job_id':identity,'state':'succeeded'})
+    def run(args,**kwargs):
+        assert args==['systemctl','show',unit,'--property=ActiveState','--value']
+        return SimpleNamespace(returncode=0,stdout='inactive\n',stderr='')
+    monkeypatch.setattr(subprocess,'run',run)
+    class LocalObservation:
+        def command(self,script):
+            import contextlib,io
+            out=io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(shlex.split(script)[-1],{})
+            return out.getvalue()
+    result=jobs.remote_status(LocalObservation(),record)
+    assert result['expected_job_id']==identity and result['expected_unit']==unit
+    assert result['dispatch']=={'job_id':identity,'state':'submitted'}
+    assert result['state']=='succeeded' and result['unit_state']=='inactive'
+    save(root/'status.json',{'job_id':'b'*32,'state':'succeeded'})
+    with pytest.raises(RuntimeError,match='Remote job identity differs'):
+        jobs.remote_status(LocalObservation(),record)
