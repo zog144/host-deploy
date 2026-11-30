@@ -72,7 +72,7 @@ class Host:
             "observed=json.loads(p.read_text()); "
             f"assert observed==json.loads({expected!r}), 'ownership epoch mismatch'"
         )
-        return 'python3 -c ' + shlex.quote(check) + '\n' + script
+        return 'python3 -I -c ' + shlex.quote(check) + ' || exit $?\n' + script
 
     def submit_command(self, script, seconds=120):
         """Submit one SSM shell command and return its durable AWS command identity."""

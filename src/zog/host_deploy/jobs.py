@@ -56,6 +56,145 @@ def serialized(code):
     return 'flock -w 30 /run/host-deploy-control.lock ' + shell_python(code)
 
 
+def workspace_lifetime(root, workspace, config):
+    """Resolve only existing, identity-bound Workspace lineage.
+
+    An adoption records ownership, not a temporary Host's original limit.
+    Never manufacture launch evidence or infer persistent lifetime from absence.
+    """
+    from .checkpoint import validate as validate_checkpoint
+    files = {
+        'workspace.json': json.dumps(workspace),
+        'host.json': json.dumps(config),
+    }
+    present = []
+    for name in ('launch.json', 'adoption.json'):
+        path = root / name
+        if path.is_symlink():
+            raise ValueError('Unsafe Workspace lifetime checkpoint')
+        if path.exists():
+            if not path.is_file() or path.stat().st_size > 1024 * 1024:
+                raise ValueError('Unsafe Workspace lifetime checkpoint')
+            files[name] = path.read_text()
+            present.append(name)
+    if len(present) != 1:
+        raise ValueError('Job submission requires exactly one authentic launch or adoption checkpoint')
+    validate_checkpoint(files)
+    evidence = json.loads(files[present[0]])
+    if present[0] == 'adoption.json':
+        if (config.get('ownership_epoch') != evidence['operation_id']
+                or config.get('adoption_operation_id') != evidence['operation_id']):
+            raise ValueError('Adoption ownership epoch differs')
+        if config.get('lifetime') != 'persistent':
+            raise ValueError('Adopted Workspace lacks an authoritative persistent lifetime or temporary uptime limit')
+        return 'persistent', None
+    if (evidence.get('schema') != 1 or evidence.get('phase') != 'created'
+            or config.get('ownership_epoch') is not None
+            or config.get('adoption_operation_id') is not None):
+        raise ValueError('Launch checkpoint is not a completed original launch')
+    specification = evidence.get('specification')
+    if not isinstance(specification, dict):
+        raise ValueError('Launch checkpoint lacks the Host lifetime specification')
+    lifetime = specification.get('lifetime', 'temporary')
+    if lifetime not in ('persistent', 'temporary') or config.get('lifetime', 'temporary') != lifetime:
+        raise ValueError('Host lifetime differs from launch specification')
+    if 'maximum_uptime_minutes' not in specification:
+        raise ValueError('Launch checkpoint lacks the Host uptime limit')
+    minutes = specification['maximum_uptime_minutes']
+    if lifetime == 'persistent':
+        if minutes is not None:
+            raise ValueError('Persistent launch must have a null uptime limit')
+        return lifetime, None
+    if type(minutes) is not int or not 10 <= minutes <= 1440:
+        raise ValueError('Invalid temporary Host uptime limit')
+    return lifetime, minutes * 60
+
+
+def lifetime_probe(lifetime, limit, timeout):
+    """Read-only remote check, usable again inside the serialized dispatch."""
+    return ('lifetime, limit, job_timeout = ' + repr((lifetime, limit, timeout)) + '\n' + r'''
+import math, os, stat, subprocess, time
+from pathlib import Path
+
+def check_lifetime(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+def expiry_properties(unit):
+    result = subprocess.run(['/usr/bin/systemctl', '--no-pager', '--all', 'show',
+        '--property=LoadState,ActiveState,UnitFileState,Job', unit],
+        capture_output=True, text=True, timeout=15)
+    values = {}
+    for line in result.stdout.splitlines():
+        key, sep, value = line.partition('=')
+        check_lifetime(sep and key not in values, 'Invalid expiry unit properties')
+        values[key] = value
+    check_lifetime(set(values) == {'LoadState','ActiveState','UnitFileState','Job'},
+                   'Expiry unit properties unavailable')
+    # Some systemd versions report not-found with a nonzero exit.
+    check_lifetime(result.returncode == 0 or
+                   (values['LoadState'] == 'not-found' and result.returncode == 1),
+                   'Expiry unit inspection failed')
+    check_lifetime(values['Job'] in ('', '0'), 'Expiry unit has a queued job')
+    return values
+
+timer = expiry_properties('host-deploy-expiry.timer')
+service = expiry_properties('host-deploy-expiry.service')
+check_lifetime(service['LoadState'] in ('loaded','masked','not-found') and
+               service['ActiveState'] == 'inactive', 'Host expiry service is not inactive')
+marker = Path('/etc/host-deploy-lifetime')
+if lifetime == 'persistent':
+    check_lifetime(limit is None, 'Unexpected persistent Host uptime limit')
+    st = marker.lstat()
+    check_lifetime(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and
+                   st.st_uid == st.st_gid == 0 and not st.st_mode & 0o022 and
+                   st.st_size <= 32 and marker.read_text().strip() == 'persistent',
+                   'Persistent Host marker missing or unsafe')
+    check_lifetime(timer['ActiveState'] == 'inactive' and
+                   ((timer['LoadState'] == 'not-found' and timer['UnitFileState'] == '') or
+                    (timer['LoadState'] in ('loaded','masked') and
+                     timer['UnitFileState'] in ('disabled','masked'))),
+                   'Persistent Host expiry timer is not disabled')
+else:
+    check_lifetime(lifetime == 'temporary' and type(limit) is int and
+                   not marker.exists() and not marker.is_symlink(),
+                   'Temporary Host lifetime evidence conflicts')
+    check_lifetime(timer['LoadState'] == 'loaded' and timer['ActiveState'] == 'active',
+                   'Temporary Host expiry timer is not active')
+    uptime = float(Path('/proc/uptime').read_text().split()[0])
+    # The effective monotonic timer deadline may be earlier than the saved
+    # policy. Use the smaller budget; never extend or reset the timer.
+    response = subprocess.check_output(['/usr/bin/busctl','get-property',
+        'org.freedesktop.systemd1',
+        '/org/freedesktop/systemd1/unit/host_2ddeploy_2dexpiry_2etimer',
+        'org.freedesktop.systemd1.Timer','NextElapseUSecMonotonic'],
+        text=True, timeout=15).split()
+    check_lifetime(len(response) == 2 and response[0] == 't' and response[1].isascii()
+                   and response[1].isdigit(), 'Expiry timer deadline unavailable')
+    next_us = int(response[1])
+    check_lifetime(0 < next_us < 2**64-1 and math.isfinite(uptime) and uptime >= 0,
+                   'Invalid Host uptime or timer deadline')
+    remaining = min(limit - uptime, next_us / 1000000 - time.monotonic())
+    check_lifetime(remaining > job_timeout + 120, 'Insufficient remaining host uptime for this job')
+print('ZOG_JOB_LIFETIME_OK')
+''')
+
+
+def verify_host_lifetime(workspace, config, host, lifetime, limit, timeout):
+    # Cloud.owned binds account/instance and ownership tags. Lifetime is a
+    # separate current observation, never taken from an unverified host.json.
+    instance = Cloud(workspace).owned(config['instance_id'], config['account_id'])
+    tags = [tag.get('Value') for tag in instance.get('Tags', [])
+            if tag.get('Key') == 'ZogLifetime']
+    if (instance.get('InstanceId') != config['instance_id']
+            or instance.get('State', {}).get('Name') != 'running'
+            or tags != [lifetime]):
+        raise ValueError('Live Host identity, state or lifetime tag differs from Workspace evidence')
+    code = lifetime_probe(lifetime, limit, timeout)
+    if host.command('python3 -I -c ' + shlex.quote(code)) != 'ZOG_JOB_LIFETIME_OK':
+        raise ValueError('Host lifetime readback was not established')
+
+
 def submit(directory,name,source,recipe,transfer='ssm'):
     validate(recipe)
     source=Path(source).resolve()
@@ -76,12 +215,18 @@ def submit(directory,name,source,recipe,transfer='ssm'):
             record={'schema':1,'name':name,'job_id':identity,'source_sha256':fingerprint,'recipe':recipe,'host':config,
                     'remote_directory':'/var/lib/host-deploy/jobs/'+identity,'unit':'host-deploy-job-'+identity+'.service',
                     'phase':'prepared','transfer':transfer}
-            save(path,record)
-        host=Host(config)
         if record['phase'] in {'submitted','submitting','collected','cancelled'}:
-            record['observed']=remote_status(host,record)
+            record['observed']=remote_status(Host(config),record)
             save(path,record)
             return record
+        if record['phase'] != 'prepared':
+            raise ValueError('Unknown job submission phase')
+        lifetime, limit = workspace_lifetime(root, workspace, config)
+        host=Host(config)
+        verify_host_lifetime(workspace, config, host, lifetime, limit, recipe['timeout_seconds'])
+        # Commit the prepared identity before any remote input or S3 object.
+        if not path.exists():
+            save(path,record)
         remote=record['remote_directory']
         host.command('install -d -m 700 '+remote)
         # Once dispatch starts, inputs are never overwritten through this API.
@@ -94,10 +239,10 @@ def submit(directory,name,source,recipe,transfer='ssm'):
         if 'publication' in recipe:
             host.upload(Path(__file__).with_name('artifacts.py').read_bytes(),remote+'/artifacts.py')
         host.upload(json.dumps(record).encode(),remote+'/job.json')
-        # Bound the job to remaining host uptime, keeping 120 seconds for shutdown.
-        limit=json.loads((root/'launch.json').read_text())['specification']['maximum_uptime_minutes']*60
-        uptime=float(host.command("cut -d ' ' -f 1 /proc/uptime"))
-        if uptime+recipe['timeout_seconds']+120>=limit: raise ValueError('Insufficient remaining host uptime for this job')
+        # Transfers can consume the remaining budget. Recheck before committing
+        # submitting, then repeat the local Host check under the dispatch lock.
+        verify_host_lifetime(workspace, config, host, lifetime, limit, recipe['timeout_seconds'])
+        probe = lifetime_probe(lifetime, limit, recipe['timeout_seconds'])
         record['phase']='submitting'
         save(path,record)
         control=Path(__file__).with_name('remote_control.py').read_text().split("if __name__ == '__main__':")[0]
@@ -114,6 +259,7 @@ with (p/'dispatch.lock').open('a') as lock:
  if (p/'dispatch.json').exists():
   print('already recorded')
  else:
+  exec({probe!r}, {{}})
   save(p/'dispatch.json',{{'job_id':{record['job_id']!r},'state':'submitting'}})
   subprocess.run(['systemd-run','--quiet','--collect','--unit='+{record['unit']!r},'--property=Type=exec','--property=KillMode=control-group','--property=TimeoutStopSec=10','--property=RuntimeMaxSec={recipe['timeout_seconds']+90}','/usr/bin/python3',str(p/'worker.py'),'run',str(p)],check=True)
   save(p/'dispatch.json',{{'job_id':{record['job_id']!r},'state':'submitted'}})
