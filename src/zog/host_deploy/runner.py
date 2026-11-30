@@ -65,14 +65,41 @@ class Host:
             sort_keys=True,
             separators=(',', ':'),
         )
-        check = (
-            "import json; from pathlib import Path; "
-            "p=Path('/var/lib/host-deploy/ownership.json'); "
-            "assert p.is_file() and not p.is_symlink(), 'ownership marker missing or unsafe'; "
-            "observed=json.loads(p.read_text()); "
-            f"assert observed==json.loads({expected!r}), 'ownership epoch mismatch'"
-        )
-        return 'python3 -c ' + shlex.quote(check) + '\n' + script
+        check = "expected = " + repr(expected) + "\n" + r'''
+import json, os, stat
+# Protected /var/lib/host-deploy/ownership.json, opened relative to verified directories.
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for part in ('var', 'lib', 'host-deploy'):
+        child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+        os.close(directory)
+        directory = child
+        st = os.fstat(directory)
+        require(st.st_uid == st.st_gid == 0 and not st.st_mode & 0o022,
+                'unsafe ownership marker ancestor')
+    fd = os.open('ownership.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, 'rb') as stream:
+        st = os.fstat(stream.fileno())
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == st.st_gid == 0
+                and stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == 1
+                and 0 < st.st_size <= 16384, 'ownership marker missing or unsafe')
+        raw = stream.read(16385)
+        require(len(raw) == st.st_size and json.loads(raw) == json.loads(expected),
+                'ownership epoch mismatch')
+        current = os.stat('ownership.json', dir_fd=directory, follow_symlinks=False)
+        require((current.st_dev, current.st_ino, current.st_mode, current.st_uid,
+                 current.st_gid, current.st_nlink, current.st_size) ==
+                (st.st_dev, st.st_ino, st.st_mode, st.st_uid,
+                 st.st_gid, st.st_nlink, st.st_size), 'ownership marker replaced')
+finally:
+    os.close(directory)
+'''
+        return 'python3 -I -c ' + shlex.quote(check) + ' || exit $?\n' + script
 
     def submit_command(self, script, seconds=120):
         """Submit one SSM shell command and return its durable AWS command identity."""
