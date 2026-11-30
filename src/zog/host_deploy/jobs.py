@@ -8,7 +8,7 @@ import shlex
 import uuid
 
 from .workspace import locked, save
-from .provision import configuration, Cloud
+from .provision import configuration, Cloud, make_request
 from .runner import Host
 
 
@@ -48,8 +48,35 @@ def shell_python(code):
 
 def remote_status(host,record):
     code=Path(__file__).with_name('remote_control.py').read_text().split("if __name__ == '__main__':")[0]
-    code += '\nprint(json.dumps(status(Path(' + repr(record['remote_directory']) + '), ' + repr(record['unit']) + ')))'
+    code += f'''
+p = Path({record['remote_directory']!r})
+unit = {record['unit']!r}
+expected = {record['job_id']!r}
+dispatch = None
+for name in ('dispatch.json', 'status.json'):
+    if (p/name).exists():
+        value = json.loads((p/name).read_text())
+        if value.get('job_id') != expected:
+            raise RuntimeError('Remote job identity differs')
+        if name == 'dispatch.json':
+            dispatch = value
+value = status(p, unit)
+value.update(expected_job_id=expected, expected_unit=unit, dispatch=dispatch)
+print(json.dumps(value))
+'''
     return json.loads(host.command(shell_python(code)))
+
+def observe_submission(host, record):
+    identifier = record.get('dispatch_command_id')
+    if identifier is not None:
+        invocation = host.inspect_command(identifier)
+        if invocation is not None:
+            if (invocation.get('CommandId') != identifier
+                    or invocation.get('InstanceId') != record['host']['instance_id']):
+                raise ValueError('Dispatch SSM invocation identity differs')
+        record['dispatch_command_observation'] = {
+            'command_id': identifier, 'status': None if invocation is None else invocation.get('Status')}
+    record['observed'] = remote_status(host, record)
 
 
 def serialized(code):
@@ -79,15 +106,45 @@ def workspace_lifetime(root, workspace, config):
             present.append(name)
     if len(present) != 1:
         raise ValueError('Job submission requires exactly one authentic launch or adoption checkpoint')
-    validate_checkpoint(files)
-    evidence = json.loads(files[present[0]])
+    try:
+        evidence = json.loads(files[present[0]])
+        if not isinstance(evidence, dict) or type(evidence.get('schema')) is not int:
+            raise ValueError('Invalid lineage schema')
+        validate_checkpoint(files)
+    except (KeyError, TypeError, AttributeError, ValueError) as error:
+        raise ValueError('Invalid Workspace lineage: ' + str(error)) from None
+    if (not re.fullmatch(r'[0-9]{12}', str(config.get('account_id', '')))
+            or not re.fullmatch(r'i-[0-9a-f]{8,32}', str(config.get('instance_id', '')))
+            or not re.fullmatch(r'[a-z]{2}-[a-z]+-\d', str(config.get('region', '')))):
+        raise ValueError('Invalid Workspace Host identity')
     if present[0] == 'adoption.json':
         if (config.get('ownership_epoch') != evidence['operation_id']
                 or config.get('adoption_operation_id') != evidence['operation_id']):
             raise ValueError('Adoption ownership epoch differs')
+        # Reconstruct the actual Gateway adoption request, using the same
+        # validator and canonical digest as the producer. This is not a
+        # general compiler-owner adoption or proof of external custody.
+        from .gateway.adoption import validate_request, _digest
+        request = {key: evidence[key] for key in (
+            'schema', 'operation_id', 'workspace_id', 'instance_id', 'account_id',
+            'region', 'missing_original_checkpoint', 'operator_authorization',
+            'saved_state_hashes', 'expected_writer_set', 'writer_acknowledgements')}
+        request.update(name=workspace['name'], profile=workspace['profile'],
+                       target_owner=evidence['owner'])
+        normalized = validate_request(request)
+        if (_digest(normalized) != evidence['request_sha256']
+                or normalized != request):
+            raise ValueError('Adoption request digest or canonical writer evidence differs')
+        from datetime import datetime
+        try:
+            adopted_at = datetime.fromisoformat(evidence['adopted_at'])
+            if adopted_at.tzinfo is None:
+                raise ValueError('Missing timezone')
+        except (TypeError, ValueError):
+            raise ValueError('Invalid adoption completion timestamp') from None
         if config.get('lifetime') != 'persistent':
             raise ValueError('Adopted Workspace lacks an authoritative persistent lifetime or temporary uptime limit')
-        return 'persistent', None
+        return 'persistent', None, None
     if (evidence.get('schema') != 1 or evidence.get('phase') != 'created'
             or config.get('ownership_epoch') is not None
             or config.get('adoption_operation_id') is not None):
@@ -95,6 +152,18 @@ def workspace_lifetime(root, workspace, config):
     specification = evidence.get('specification')
     if not isinstance(specification, dict):
         raise ValueError('Launch checkpoint lacks the Host lifetime specification')
+    request = evidence.get('request')
+    if not isinstance(request, dict) or not re.fullmatch(r'[0-9a-f]{32}', str(request.get('ClientToken', ''))):
+        raise ValueError('Launch checkpoint lacks original request or ClientToken')
+    if set(evidence) != {'schema','phase','account_id','instance_id','specification','request'}:
+        raise ValueError('Unexpected original launch checkpoint fields')
+    try:
+        expected = make_request(workspace, specification, request['ClientToken'])
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise ValueError('Invalid original launch specification: ' + str(error)) from None
+    # JSON comparison also distinguishes bools from integers.
+    if json.dumps(request, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError('Original launch request differs from specification or Workspace')
     lifetime = specification.get('lifetime', 'temporary')
     if lifetime not in ('persistent', 'temporary') or config.get('lifetime', 'temporary') != lifetime:
         raise ValueError('Host lifetime differs from launch specification')
@@ -104,10 +173,10 @@ def workspace_lifetime(root, workspace, config):
     if lifetime == 'persistent':
         if minutes is not None:
             raise ValueError('Persistent launch must have a null uptime limit')
-        return lifetime, None
+        return lifetime, None, request
     if type(minutes) is not int or not 10 <= minutes <= 1440:
         raise ValueError('Invalid temporary Host uptime limit')
-    return lifetime, minutes * 60
+    return lifetime, minutes * 60, request
 
 
 def lifetime_probe(lifetime, limit, timeout):
@@ -161,7 +230,6 @@ else:
                    'Temporary Host lifetime evidence conflicts')
     check_lifetime(timer['LoadState'] == 'loaded' and timer['ActiveState'] == 'active',
                    'Temporary Host expiry timer is not active')
-    uptime = float(Path('/proc/uptime').read_text().split()[0])
     # The effective monotonic timer deadline may be earlier than the saved
     # policy. Use the smaller budget; never extend or reset the timer.
     response = subprocess.check_output(['/usr/bin/busctl','get-property',
@@ -172,6 +240,8 @@ else:
     check_lifetime(len(response) == 2 and response[0] == 't' and response[1].isascii()
                    and response[1].isdigit(), 'Expiry timer deadline unavailable')
     next_us = int(response[1])
+    # Sample after the potentially slow busctl call, not before it.
+    uptime = float(Path('/proc/uptime').read_text().split()[0])
     check_lifetime(0 < next_us < 2**64-1 and math.isfinite(uptime) and uptime >= 0,
                    'Invalid Host uptime or timer deadline')
     remaining = min(limit - uptime, next_us / 1000000 - time.monotonic())
@@ -180,7 +250,7 @@ print('ZOG_JOB_LIFETIME_OK')
 ''')
 
 
-def verify_host_lifetime(workspace, config, host, lifetime, limit, timeout):
+def verify_host_lifetime(workspace, config, host, lifetime, limit, timeout, request):
     # Cloud.owned binds account/instance and ownership tags. Lifetime is a
     # separate current observation, never taken from an unverified host.json.
     instance = Cloud(workspace).owned(config['instance_id'], config['account_id'])
@@ -190,6 +260,10 @@ def verify_host_lifetime(workspace, config, host, lifetime, limit, timeout):
             or instance.get('State', {}).get('Name') != 'running'
             or tags != [lifetime]):
         raise ValueError('Live Host identity, state or lifetime tag differs from Workspace evidence')
+    if request is not None:
+        for key in ('ClientToken','ImageId','InstanceType'):
+            if instance.get(key) != request[key]:
+                raise ValueError('Live Host differs from original launch ' + key)
     code = lifetime_probe(lifetime, limit, timeout)
     if host.command('python3 -I -c ' + shlex.quote(code)) != 'ZOG_JOB_LIFETIME_OK':
         raise ValueError('Host lifetime readback was not established')
@@ -208,7 +282,7 @@ def submit(directory,name,source,recipe,transfer='ssm'):
         fingerprint=sha(source)
         if path.exists():
             record=json.loads(path.read_text())
-            if record['source_sha256']!=fingerprint or record['recipe']!=recipe or record['host']!=config:
+            if record['source_sha256']!=fingerprint or record['recipe']!=recipe or record['host']!=config or record.get('transfer')!=transfer:
                 raise ValueError('Existing job is bound to different inputs or host')
         else:
             identity=uuid.uuid4().hex
@@ -216,14 +290,14 @@ def submit(directory,name,source,recipe,transfer='ssm'):
                     'remote_directory':'/var/lib/host-deploy/jobs/'+identity,'unit':'host-deploy-job-'+identity+'.service',
                     'phase':'prepared','transfer':transfer}
         if record['phase'] in {'submitted','submitting','collected','cancelled'}:
-            record['observed']=remote_status(Host(config),record)
+            observe_submission(Host(config), record)
             save(path,record)
             return record
         if record['phase'] != 'prepared':
             raise ValueError('Unknown job submission phase')
-        lifetime, limit = workspace_lifetime(root, workspace, config)
+        lifetime, limit, request = workspace_lifetime(root, workspace, config)
         host=Host(config)
-        verify_host_lifetime(workspace, config, host, lifetime, limit, recipe['timeout_seconds'])
+        verify_host_lifetime(workspace, config, host, lifetime, limit, recipe['timeout_seconds'], request)
         # Commit the prepared identity before any remote input or S3 object.
         if not path.exists():
             save(path,record)
@@ -241,7 +315,7 @@ def submit(directory,name,source,recipe,transfer='ssm'):
         host.upload(json.dumps(record).encode(),remote+'/job.json')
         # Transfers can consume the remaining budget. Recheck before committing
         # submitting, then repeat the local Host check under the dispatch lock.
-        verify_host_lifetime(workspace, config, host, lifetime, limit, recipe['timeout_seconds'])
+        verify_host_lifetime(workspace, config, host, lifetime, limit, recipe['timeout_seconds'], request)
         probe = lifetime_probe(lifetime, limit, recipe['timeout_seconds'])
         record['phase']='submitting'
         save(path,record)
@@ -264,7 +338,12 @@ with (p/'dispatch.lock').open('a') as lock:
   subprocess.run(['systemd-run','--quiet','--collect','--unit='+{record['unit']!r},'--property=Type=exec','--property=KillMode=control-group','--property=TimeoutStopSec=10','--property=RuntimeMaxSec={recipe['timeout_seconds']+90}','/usr/bin/python3',str(p/'worker.py'),'run',str(p)],check=True)
   save(p/'dispatch.json',{{'job_id':{record['job_id']!r},'state':'submitted'}})
   print('submitted')'''
-        host.command(serialized(code))
+        identifier = host.submit_command(serialized(code))
+        # The send reply may be lost. Once a command identity is known,
+        # durably bind it before waiting; never resend a submitting job.
+        record['dispatch_command_id'] = identifier
+        save(path, record)
+        host.wait_command(identifier)
         record['phase']='submitted'
         save(path,record)
         return record
@@ -276,7 +355,7 @@ def inspect(directory,name):
         path=record_path(root,name)
         record=json.loads(path.read_text())
         if record['host']!=config: raise ValueError('Job host mismatch')
-        record['observed']=remote_status(Host(config),record)
+        observe_submission(Host(config), record)
         save(path,record)
         return record
 
