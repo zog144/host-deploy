@@ -20,6 +20,7 @@ def allowed(name):
         'host.json',
         'launch.json',
         'adoption.json',
+        'persistent-lifetime-decision.json',
         'storage.json',
         'host-discover-install.json',
     } or bool(re.fullmatch(r'(jobs|reboots|image-build-lanes)/[A-Za-z0-9_-]{1,80}\.json', name))
@@ -90,6 +91,22 @@ def validate(files):
                 )
             ):
                 raise ValueError('Checkpoint adoption lineage mismatch')
+    if 'persistent-lifetime-decision.json' in values:
+        from .gateway.lifetime_decision import validate_receipt, validate_decision
+        receipt = values['persistent-lifetime-decision.json']
+        binding = receipt['binding']
+        decision = validate_decision(binding['decision'])
+        validate_receipt(receipt,binding)
+        def raw_hash(name):
+            data=files[name]
+            return hashlib.sha256(data.encode() if isinstance(data,str) else data).hexdigest()
+        if (not host or not adoption or host != binding['projected_host']
+                or raw_hash('host.json') != binding['projected_host_sha256']
+                or raw_hash('workspace.json') != binding['workspace_sha256']
+                or raw_hash('adoption.json') != decision['adoption_sha256']
+                or any(host.get(key) != decision[key] for key in
+                       ('workspace_id','instance_id','account_id','region','ownership_epoch','adoption_operation_id'))):
+            raise ValueError('Checkpoint persistent lifetime decision projection differs')
     discovery = values.get('host-discover-install.json')
     if discovery:
         if not host or any(discovery.get(key) != host.get(key) for key in ('instance_id','account_id','region')):
