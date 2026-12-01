@@ -190,3 +190,48 @@ def test_projected_without_receipt_held(case):
     save(case.target/'host.json',json.loads(case.old)|{'lifetime':'persistent'})
     with pytest.raises(ValueError,match='no decision'):
         run(case,status_only=True)
+
+
+@pytest.mark.parametrize('boundary',['receipt','host'])
+def test_rename_completed_before_barrier_failure(case,monkeypatch,boundary,tmp_path):
+    real=decision.save
+    name=decision.RECEIPT if boundary=='receipt' else 'host.json'
+    def fail(path,value):
+        real(path,value)
+        if path.name==name:
+            raise OSError('rename visible but barrier uncertain')
+    with monkeypatch.context() as patch:
+        patch.setattr(decision,'save',fail)
+        with pytest.raises(OSError,match='barrier'):
+            run(case)
+    receipt=(case.target/decision.RECEIPT).read_bytes()
+    if boundary=='receipt':
+        assert (case.target/'host.json').read_bytes()==case.old
+        with pytest.raises(ValueError):
+            checkpoint.export(case.target,tmp_path/'incomplete.zip')
+    else:
+        assert run(case,status_only=True)['phase']=='applied'
+    assert run(case)['phase']=='applied'
+    assert (case.target/decision.RECEIPT).read_bytes()==receipt
+    unchanged(case)
+
+
+def test_dispatcher_lock_blocks_decision(case):
+    from zog.host_deploy.gateway.ledger import dispatcher_lock
+    with dispatcher_lock(case.root):
+        with pytest.raises(RuntimeError,match='dispatcher'):
+            run(case)
+    assert case.calls==[]
+
+
+def test_rehashed_original_request_mismatch_is_denied(case):
+    path=case.root/'adoptions'/('a'*32+'.json')
+    record=json.loads(path.read_bytes())
+    record['request']['writer_acknowledgements'][0]['quiesced']=False
+    record['request_sha256']=adoption._digest(record['request'])
+    save(path,record)
+    case.value['adoption_record_sha256']=decision.sha(path.read_bytes())
+    with pytest.raises(ValueError):
+        run(case)
+    assert case.calls==[]
+    assert (case.target/'host.json').read_bytes()==case.old

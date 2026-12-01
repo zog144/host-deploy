@@ -4,6 +4,7 @@ No tag, remote marker, timer, adoption, queue, or build mutation. This is a
 local projection of an independently authorized policy, not a new adoption.
 """
 import argparse
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -154,6 +155,16 @@ def validate_receipt(receipt, binding):
             and receipt['receipt_sha256'] == _digest({k:v for k,v in receipt.items()
                                                      if k != 'receipt_sha256'}),
             'Lifetime decision receipt differs')
+    try:
+        recorded = datetime.fromisoformat(receipt['recorded_at'])
+        require(recorded.tzinfo is not None, 'Decision timestamp lacks timezone')
+    except (TypeError, ValueError):
+        raise ValueError('Invalid decision timestamp') from None
+    original, projected = binding['original_host'], binding['projected_host']
+    require(type(original) is dict and original.get('lifetime') in (None,'temporary')
+            and projected == dict(original,lifetime='persistent')
+            and binding['projected_host_sha256'] == sha((json.dumps(projected,indent=2)+'\n').encode()),
+            'Invalid lifetime-only host projection')
     observed = receipt['observed']
     require(type(observed) is dict and set(observed) == {
         'instance_id','state','lifetime_tag','command_id','probe_sha256','probe_output'},

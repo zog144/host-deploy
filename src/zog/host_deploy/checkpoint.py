@@ -100,7 +100,10 @@ def validate(files):
         def raw_hash(name):
             data=files[name]
             return hashlib.sha256(data.encode() if isinstance(data,str) else data).hexdigest()
-        if (not host or not adoption or host != binding['projected_host']
+        if (not host or not adoption or host.get('lifetime') != 'persistent'
+                or binding['adoption_request_sha256'] != adoption['request_sha256']
+                or binding['adoption_inventory_sha256'] != adoption['inventory_sha256']
+                or host != binding['projected_host']
                 or raw_hash('host.json') != binding['projected_host_sha256']
                 or raw_hash('workspace.json') != binding['workspace_sha256']
                 or raw_hash('adoption.json') != decision['adoption_sha256']
