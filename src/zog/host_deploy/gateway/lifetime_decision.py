@@ -230,6 +230,12 @@ def record_decision(root, decision, *, status_only=False, cloud_factory=Cloud,
             require(original or projected, 'Host projection differs from retained decision')
         else:
             require(original, 'Original host bytes differ; no decision may be manufactured')
+        if projected and not status_only:
+            # A prior rename may have succeeded before its directory fsync.
+            for name in (RECEIPT,'host.json'):
+                with (target/name).open('rb') as stream:
+                    os.fsync(stream.fileno())
+            sync(target)
         if status_only or projected:
             return {'phase':'applied' if projected else 'prepared' if receipt else 'not-recorded',
                     'receipt':receipt,'host_sha256':current_hash}
