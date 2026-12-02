@@ -20,6 +20,7 @@ def allowed(name):
         'host.json',
         'launch.json',
         'adoption.json',
+        'persistent-lifetime-decision.json',
         'storage.json',
         'host-discover-install.json',
     } or bool(re.fullmatch(r'(jobs|reboots|image-build-lanes)/[A-Za-z0-9_-]{1,80}\.json', name))
@@ -90,6 +91,25 @@ def validate(files):
                 )
             ):
                 raise ValueError('Checkpoint adoption lineage mismatch')
+    if 'persistent-lifetime-decision.json' in values:
+        from .gateway.lifetime_decision import validate_receipt, validate_decision
+        receipt = values['persistent-lifetime-decision.json']
+        binding = receipt['binding']
+        decision = validate_decision(binding['decision'])
+        validate_receipt(receipt,binding)
+        def raw_hash(name):
+            data=files[name]
+            return hashlib.sha256(data.encode() if isinstance(data,str) else data).hexdigest()
+        if (not host or not adoption or host.get('lifetime') != 'persistent'
+                or binding['adoption_request_sha256'] != adoption['request_sha256']
+                or binding['adoption_inventory_sha256'] != adoption['inventory_sha256']
+                or host != binding['projected_host']
+                or raw_hash('host.json') != binding['projected_host_sha256']
+                or raw_hash('workspace.json') != binding['workspace_sha256']
+                or raw_hash('adoption.json') != decision['adoption_sha256']
+                or any(host.get(key) != decision[key] for key in
+                       ('workspace_id','instance_id','account_id','region','ownership_epoch','adoption_operation_id'))):
+            raise ValueError('Checkpoint persistent lifetime decision projection differs')
     discovery = values.get('host-discover-install.json')
     if discovery:
         if not host or any(discovery.get(key) != host.get(key) for key in ('instance_id','account_id','region')):
@@ -173,6 +193,16 @@ def export(directory, output, handoff=False):
         return {'checkpoint': str(output), 'workspace_id': workspace['workspace_id'], 'retired': (root/'retired.json').exists()}
 
 
+def _stage_file(path, data):
+    """Write validated archive bytes into a private, unpublished tree."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'wb') as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def restore(archive, directory):
     target = Path(directory).absolute()
     if target.exists():
@@ -197,10 +227,20 @@ def restore(archive, directory):
     staging = Path(tempfile.mkdtemp(prefix='.restore-', dir=target.parent))
     try:
         for name, data in files.items():
-            save(staging/name, json.loads(data))
-        descriptor = os.open(staging, os.O_DIRECTORY)
-        try: os.fsync(descriptor)
-        finally: os.close(descriptor)
+            _stage_file(staging/name, data)
+        # The receipt binds actual JSON bytes, not just decoded values.
+        # Read back from disk and repeat validation before publishing.
+        staged = {name: (staging/name).read_bytes() for name in files}
+        if staged != files:
+            raise ValueError('Staged checkpoint bytes differ from validated archive')
+        if validate(staged) != workspace:
+            raise ValueError('Staged checkpoint identity mismatch')
+        # File contents were synced by _stage_file. Sync nested directory
+        # entries before their parents and the final destination rename.
+        for folder, _, _ in os.walk(staging, topdown=False):
+            descriptor = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try: os.fsync(descriptor)
+            finally: os.close(descriptor)
         # Reserve the target without replacing any pre-existing destination.
         target.mkdir(mode=0o700)
         try:

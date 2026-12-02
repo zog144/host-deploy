@@ -1,4 +1,5 @@
 import json
+import stat
 import zipfile
 
 import pytest
@@ -115,3 +116,47 @@ def test_checkpoint_preserves_image_build_lane_record(tmp_path):
     assert json.loads(
         (target/'image-build-lanes/lane-a.json').read_text()
     ) == record
+
+
+def test_restore_preserves_nested_raw_json(tmp_path):
+    from zog.host_deploy.workspace import save
+    import uuid
+    source=tmp_path/'source'
+    workspace=initialize(source,'reboot','development','us-east-1')
+    host={key:workspace[key] for key in ['workspace_id','profile','region']}
+    host.update(instance_id='i-test',account_id='123')
+    save(source/'host.json',host)
+    save(source/'launch.json',{'instance_id':'i-test','account_id':'123'})
+    identity=uuid.uuid4().hex
+    record={'name':'recovery','workflow_id':identity,'host':host,
+            'remote_directory':'/var/lib/host-deploy/reboots/'+identity}
+    path=source/'reboots/recovery.json'
+    path.parent.mkdir()
+    raw=(' \n'+json.dumps(record,sort_keys=True,separators=(',',':'))+'\n\t').encode()
+    path.write_bytes(raw)
+    archive=tmp_path/'checkpoint.zip'
+    checkpoint.export(source,archive)
+    target=tmp_path/'restored'
+    checkpoint.restore(archive,target)
+    restored=target/'reboots/recovery.json'
+    assert restored.read_bytes()==raw
+    assert stat.S_IMODE(restored.stat().st_mode)==0o600
+    assert stat.S_IMODE(target.stat().st_mode)==0o700
+    assert stat.S_IMODE(restored.parent.stat().st_mode)==0o700
+
+
+def test_restore_checks_staged_bytes_before_publication(tmp_path,monkeypatch):
+    source=tmp_path/'source'
+    initialize(source,'example','development','us-east-1')
+    archive=tmp_path/'checkpoint.zip'
+    checkpoint.export(source,archive)
+    real=checkpoint._stage_file
+    def stage(path,data):
+        # Semantically equivalent but wrong raw bytes must fail before rename.
+        real(path,data+b' ')
+    monkeypatch.setattr(checkpoint,'_stage_file',stage)
+    target=tmp_path/'restored'
+    with pytest.raises(ValueError,match='Staged checkpoint bytes differ'):
+        checkpoint.restore(archive,target)
+    assert not target.exists()
+    assert not list(tmp_path.glob('.restore-*'))
