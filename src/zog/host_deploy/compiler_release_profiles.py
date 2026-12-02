@@ -1,4 +1,4 @@
-"""Independently selected wheelhouses from host-install run 46951190534.
+"""Independently selected wheelhouses from host-install run 46956947727.
 
 Static source and byte pins, not a caller-supplied or moving selection.
 Reference installed RECORD/tree/launcher values are not native hashes.
@@ -14,15 +14,15 @@ import stat
 import zipfile
 from email.parser import BytesParser
 
-RUN_ID = 46951190534
-PACKAGER_REVISION = "a93df00b63e540c8236b952453608ec7f6bd4390"
+RUN_ID = 46956947727
+PACKAGER_REVISION = "ae264e9823f64e36c149018e97f3182a35f8bfc4"
 _PINS = json.loads(r'''{
   "r5": {
     "schema": "zog-r5-recovery-controller-selection-v1",
     "lane": "r5-release-recovery",
-    "artifact_id": 15644870340,
-    "artifact_sha256": "d1bdbda196712ebda8d29ccd9d0f60a0f657897326e296cb1e2cde5c673950e6",
-    "manifest_sha256": "6227bd2776d69f90bfd29250ec5d49b9a517125c311eec16db757805bfb33512",
+    "artifact_id": 15645963101,
+    "artifact_sha256": "d2ce210b8c0156351be89dda0674fe8fe1e666df45bffdf216fe276a74d5c90f",
+    "manifest_sha256": "0ea4c813d3477f7e1c2a624ab1b0e5ae520f75227218a44cce0ebb9cff3b4093",
     "sources": {
       "box-control": {
         "revision": "52699d3a4e495c96be2c5aa3eb3508fd111fb9b9",
@@ -55,9 +55,9 @@ _PINS = json.loads(r'''{
   "fonts": {
     "schema": "zog-native-fonts-controller-selection-v1",
     "lane": "gateway-first-fonts-runtime",
-    "artifact_id": 15645080346,
-    "artifact_sha256": "40d110026c134d6b2dee163ccbb6dccf5bd7c72bac0610524851b2fae38eb04f",
-    "manifest_sha256": "b471e5276bc9b4d6f9036d4a738ecdc595ecbc774c7a449c4b93d8ed9021b895",
+    "artifact_id": 15645708575,
+    "artifact_sha256": "4eb80a1ade449e322f7deb6af69b80549c9c48ef3b4d1247d7581ba572d88b47",
+    "manifest_sha256": "0a41438614f246b085fa1938c04f2914d6a60441d1f2d6355c279c0dec3c76c4",
     "sources": {
       "box-control": {
         "revision": "b5903779e72ea852a125a268dcd35189339dc4ae",
@@ -70,6 +70,10 @@ _PINS = json.loads(r'''{
       "root-control": {
         "revision": "4d1e3c0e18f9474f328d13fadb0688d8a63898a4",
         "source_tree_sha256": "8c999bb95c95386fe1285524b62aa3212b90b85efae4c71006b5edcf635c847d"
+      },
+      "build-record": {
+        "revision": "a866c9c4b0dd385045f00ce2de7d809f5b67c104",
+        "source_tree_sha256": "4fd1c4ddab8c3f4df47e71dbe1f6578a3a484df0c1df48b5615ef9594efa12ed"
       }
     },
     "modules": {
@@ -84,6 +88,10 @@ _PINS = json.loads(r'''{
       "root-control-module": {
         "sha256": "425585605f3c509780f0add6471690ecadd84777cfe2cce6303e4afdfb98e58a",
         "size": 47509
+      },
+      "build-record-module": {
+        "sha256": "ee5236832e90eee68ed1c2a0839c9ca98e17bb1bc4b41978168f63d4db14b8af",
+        "size": 1919
       }
     }
   }
@@ -159,17 +167,23 @@ def _verify(profile, raw, names, read):
           and m["schema"] == "zog-compiler-release-wheelhouse-v1"
           and all(m[k] is False for k in ("native_installed","selection_approved","execution_authorized")),
           "Manifest selection differs")
-    _need(set(m["wheels"]) == {"root-control","box-control","image-build","dbus-next"},
+    _need(set(m["wheels"]) == set(selected["sources"]) | {"dbus-next"},
           "Incomplete wheel closure")
+    _need(set(m["reference_installed"]) == set(selected["sources"]),
+          "Incomplete reference installed components")
     expected = {"manifest.json"} | {"wheels/"+w["filename"] for w in m["wheels"].values()}
     _need(set(names) == expected, "Unexpected wheelhouse member")
     count = 0
     for role, row in m["wheels"].items():
         module = m["reference_installed"].get(role)
-        if module:
+        if module is not None:
             _need(module["module_sha256"] == selected["modules"][role+"-module"]["sha256"],
                   "Manifest critical module differs")
         count += _audit_wheel(role, read("wheels/"+row["filename"]), row, module)
+        if module is not None:
+            with zipfile.ZipFile(io.BytesIO(read("wheels/"+row["filename"]))) as wheel:
+                body = wheel.read(module["module"].split("/site-packages/",1)[1])
+                _need(len(body) == selected["modules"][role+"-module"]["size"], "Critical module size differs")
     return {"profile":profile,"run_id":RUN_ID,"artifact_id":selected["artifact_id"],
             "manifest_sha256":selected["manifest_sha256"],"sources":selected["sources"],
             "hashed_wheel_record_members":count,"execution_authorized":False,

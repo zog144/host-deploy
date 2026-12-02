@@ -18,7 +18,8 @@ PROFILES = {"r5":r5, "fonts":fonts}
 ROLES = ("root-control","box-control","image-build")
 PATHS = {"root-control":"src/zog/root_control/build.py",
          "box-control":"box-control/src/zog/box_control/build_jobs.py",
-         "image-build":"src/zog/image_build/box_control_adapter.py"}
+         "image-build":"src/zog/image_build/box_control_adapter.py",
+         "build-record":"src/zog/build_record/__init__.py"}
 
 
 def selection(tmp_path, monkeypatch, name):
@@ -27,6 +28,13 @@ def selection(tmp_path, monkeypatch, name):
     value.update(schema=p["schema"],sources=p["sources"],
                  wheelhouse_manifest_sha256=p["manifest_sha256"])
     value["lane"]["name"] = p["lane"]
+    if name == "fonts":
+        site = Path(next(r["path"] for r in value["files"] if r["role"]=="root-control-module")).parent.parent.parent
+        for role,path in (("build-record-module",site/"zog/build_record/__init__.py"),
+                          ("build-record-record",site/"build_record-0.8.2.dist-info/RECORD")):
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(b"fixture")
+            value["files"].append(dict(role=role,path=str(path),sha256=hashlib.sha256(b"fixture").hexdigest(),size=7))
     for row in value["files"]:
         if row["role"] in p["modules"]:
             row.update(p["modules"][row["role"]])
@@ -99,7 +107,7 @@ def test_actual_clean_source_checkouts_and_cross_mix(tmp_path,monkeypatch,name):
     verifier=PROFILES[name]
     other="fonts" if name=="r5" else "r5"
     value=selection(tmp_path,monkeypatch,name)
-    selected={role:root/name/role for role in ROLES}
+    selected={role:root/name/role for role in verifier.SELECTED_SOURCES}
     assert verifier.inspect_sources(value,selected)["execution_authorized"] is False
     for role in ROLES:
         mixed=selected|{role:root/other/role}
@@ -113,7 +121,7 @@ def test_actual_critical_module_record_and_capture(tmp_path,monkeypatch,name):
     root=companions()
     verifier=PROFILES[name]
     value=selection(tmp_path,monkeypatch,name)
-    for role in ROLES:
+    for role in verifier.SELECTED_SOURCES:
         module=next(x for x in value["files"] if x["role"]==role+"-module")
         record=next(x for x in value["files"] if x["role"]==role+"-record")
         data=(root/name/role/PATHS[role]).read_bytes()
@@ -133,7 +141,7 @@ def test_actual_critical_module_record_and_capture(tmp_path,monkeypatch,name):
     assert evidence["installed_tree_sha256"]==value["installed_tree_sha256"]
     assert evidence["execution_authorized"] is False
     other=fonts if name=="r5" else r5
-    with pytest.raises(boot_a.RuntimeHold,match="critical module"):
+    with pytest.raises(boot_a.RuntimeHold,match="critical module|installed build-record-module"):
         other.capture_installed_inventory(value["release_id"])
 
 
@@ -148,7 +156,7 @@ def test_actual_selected_artifact_and_mixed_bundle(tmp_path,name):
     archive=Path(directory)/f"github-actions-artifact-{p['artifact_id']}.zip"
     foreign_archive=Path(directory)/f"github-actions-artifact-{foreign['artifact_id']}.zip"
     result=verifier.verify_artifact(archive)
-    assert result["hashed_wheel_record_members"]==(222 if name=="r5" else 213)
+    assert result["hashed_wheel_record_members"]==(222 if name=="r5" else 230)
     assert result["execution_authorized"] is False
     with pytest.raises(ValueError,match="Artifact differs"):
         verifier.verify_artifact(foreign_archive)
@@ -167,3 +175,51 @@ def test_manifest_pin_is_not_supplied_by_caller(tmp_path):
     (tmp_path/"manifest.json").write_text('{"profile":"r5"}')
     with pytest.raises(ValueError,match="manifest differs"):
         r5.verify_wheelhouse(tmp_path)
+
+
+def test_fonts_requires_exact_fifth_source_module_record(tmp_path,monkeypatch):
+    value=selection(tmp_path,monkeypatch,"fonts")
+    assert fonts.validate(value)==value
+    missing=copy.deepcopy(value)
+    del missing["sources"]["build-record"]
+    with pytest.raises(boot_a.RuntimeHold,match="source selection"):
+        fonts.validate(missing)
+    foreign=copy.deepcopy(value)
+    foreign["sources"]["build-record"]["revision"]="f"*40
+    with pytest.raises(boot_a.RuntimeHold,match="pinned tuple"):
+        fonts.validate(foreign)
+    for role in ("build-record-module","build-record-record"):
+        missing=copy.deepcopy(value)
+        missing["files"]=[row for row in missing["files"] if row["role"]!=role]
+        with pytest.raises(boot_a.RuntimeHold):
+            fonts.validate(missing)
+    wrong=copy.deepcopy(value)
+    next(row for row in wrong["files"] if row["role"]=="build-record-record")["path"]=next(
+        row["path"] for row in wrong["files"] if row["role"]=="build-record-record").replace("0.8.2","0.8.1")
+    with pytest.raises(boot_a.RuntimeHold,match="version differs"):
+        fonts.validate(wrong)
+    wrong=copy.deepcopy(value)
+    next(row for row in wrong["files"] if row["role"]=="build-record-module")["sha256"]="f"*64
+    with pytest.raises(boot_a.RuntimeHold,match="critical module"):
+        fonts.validate(wrong)
+
+
+@pytest.mark.parametrize("name,old",[("r5","6227bd2776d69f90bfd29250ec5d49b9a517125c311eec16db757805bfb33512"),
+                                      ("fonts","b471e5276bc9b4d6f9036d4a738ecdc595ecbc774c7a449c4b93d8ed9021b895")])
+def test_previous_same_profile_manifest_held(tmp_path,monkeypatch,name,old):
+    value=selection(tmp_path,monkeypatch,name)
+    value["wheelhouse_manifest_sha256"]=old
+    with pytest.raises(boot_a.RuntimeHold,match="wheelhouse manifest"):
+        PROFILES[name].validate(value)
+
+
+@pytest.mark.parametrize("name,old_id",[("r5",15644870340),("fonts",15645080346)])
+def test_previous_run_artifact_refused(tmp_path,name,old_id):
+    directory=os.environ.get("ZOG_COMPILER_PROFILE_ARTIFACTS")
+    if not directory:
+        pytest.skip("exact selected downloaded artifacts not supplied")
+    path=Path(directory)/f"github-actions-artifact-{old_id}.zip"
+    if not path.exists():
+        pytest.skip("previous exact artifact not supplied")
+    with pytest.raises(ValueError,match="Artifact differs"):
+        PROFILES[name].verify_artifact(path)

@@ -61,6 +61,12 @@ jobs:
           ref: 1d73b01f22d6b8e4cd4e523140497016595ff5c9
           path: companions/fonts/image-build
           persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/build-record
+          ref: a866c9c4b0dd385045f00ce2de7d809f5b67c104
+          path: companions/fonts/build-record
+          persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: ${{ matrix.python }}

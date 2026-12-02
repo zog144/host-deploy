@@ -106,6 +106,17 @@ def _profile_pins(profile):
     return pins(profile)
 
 
+def _module_suffixes(profile):
+    # Keep the historical Boot A / R5 three-module contract unchanged.
+    return (dict(MODULE_PATH_SUFFIXES, **{"build-record-module": "/zog/build_record/__init__.py"})
+            if profile == "fonts" else MODULE_PATH_SUFFIXES)
+
+
+def _record_roles(profile):
+    return frozenset(role.removesuffix("-module") + "-record"
+                     for role in _module_suffixes(profile))
+
+
 def validate(selection, *, _profile=None):
     """Validate reviewed source pins and immutable install/rollback selection."""
     selected = _profile_pins(_profile)
@@ -122,7 +133,7 @@ def validate(selection, *, _profile=None):
     if type(release) is not str or _ID.fullmatch(release) is None:
         raise RuntimeHold("invalid immutable release identifier")
     folder = RELEASES + "/" + release
-    sources = _exact(selection["sources"], COMPONENTS, "source selection")
+    sources = _exact(selection["sources"], selected["sources"], "source selection")
     for role, source in sources.items():
         _exact(source, {"revision", "source_tree_sha256"}, role + " source")
         if type(source["revision"]) is not str or _GIT.fullmatch(source["revision"]) is None:
@@ -199,8 +210,10 @@ def validate(selection, *, _profile=None):
         raise RuntimeHold("Fonts lane must remain explicitly disabled")
     _hash(lane["specification_sha256"], "lane candidate specification")
     _hash(selection["installed_tree_sha256"], "selected version complete installed tree")
+    modules = _module_suffixes(_profile)
+    separate_records = _record_roles(_profile)
     files = selection["files"]
-    if type(files) is not list or len(files) < len(REQUIRED_FILES) + 1 or len(files) > 4096:
+    if type(files) is not list or len(files) < len(modules) + 1 or len(files) > 4096:
         raise RuntimeHold("incomplete installed-byte inventory")
     seen_names, seen_paths = set(), set()
     for item in files:
@@ -214,21 +227,25 @@ def validate(selection, *, _profile=None):
         if not _under(path, folder) or path in seen_paths:
             raise RuntimeHold("installed bytes are not independently versioned")
         seen_paths.add(path)
-        if role in MODULE_PATH_SUFFIXES and not path.endswith(MODULE_PATH_SUFFIXES[role]):
+        if role in modules and not path.endswith(modules[role]):
             raise RuntimeHold("installed critical module path differs from selected component")
-        if (role in SEPARATE_RECORD_ROLES | AGGREGATE_RECORD_ROLES
+        if (role in separate_records | AGGREGATE_RECORD_ROLES
                 and not path.endswith(".dist-info/RECORD")):
             raise RuntimeHold("installed RECORD role must name an actual distribution RECORD")
+        if role == "build-record-record" and _profile == "fonts" and not path.endswith("/build_record-0.8.2.dist-info/RECORD"):
+            raise RuntimeHold("Build Record distribution version differs")
+        if _profile == "r5" and role in {"build-record-module", "build-record-record"}:
+            raise RuntimeHold("R5 profile excludes Build Record")
         _hash(item["sha256"], "installed file SHA256")
         if type(item["size"]) is not int or not 0 < item["size"] <= 512 * 1024 * 1024:
             raise RuntimeHold("invalid installed file length")
-    if not REQUIRED_FILES.issubset(seen_names):
+    if not set(modules).issubset(seen_names):
         raise RuntimeHold("controller/producer critical module closure is incomplete")
-    record_roles = seen_names & (SEPARATE_RECORD_ROLES | AGGREGATE_RECORD_ROLES)
-    if record_roles not in (SEPARATE_RECORD_ROLES, AGGREGATE_RECORD_ROLES):
+    record_roles = seen_names & (separate_records | AGGREGATE_RECORD_ROLES)
+    if record_roles not in (separate_records, AGGREGATE_RECORD_ROLES):
         raise RuntimeHold("installed distribution RECORD closure is incomplete")
     if _profile is not None:
-        if record_roles != SEPARATE_RECORD_ROLES:
+        if record_roles != separate_records:
             raise RuntimeHold("profile requires separate component wheel RECORDs")
         for item in files:
             expected = selected["modules"].get(item["role"])
@@ -282,12 +299,13 @@ def source_tree_sha256(source):
 
 
 def inspect_sources(selection, checkouts, *, _profile=None):
-    """Verify all three exact clean source revisions and tracked byte trees."""
+    """Verify every exact clean source revision and tracked byte tree."""
     validate(selection, _profile=_profile)
-    _exact(checkouts, COMPONENTS, "source checkout selection")
-    if len({str(Path(path).resolve()) for path in checkouts.values()}) != 3:
+    roles = _profile_pins(_profile)["sources"]
+    _exact(checkouts, roles, "source checkout selection")
+    if len({str(Path(path).resolve()) for path in checkouts.values()}) != len(roles):
         raise RuntimeHold("controller and producer sources must be distinct")
-    for role in sorted(COMPONENTS):
+    for role in sorted(roles):
         if source_tree_sha256(checkouts[role]) != selection["sources"][role]:
             raise RuntimeHold("reviewed " + role + " source revision or SHA256 differs")
     return {"schema": _profile_pins(_profile)["schema"], "status": "exact-source-bytes-verified",
@@ -446,11 +464,7 @@ def capture_installed_inventory(release_id, *, _profile=None):
         raise RuntimeHold("invalid installed immutable version ID")
     root = Path(RELEASES) / release_id
     inventory = _retained_tree_inventory(root)
-    required_modules = {
-        "root-control-module": "/zog/root_control/build.py",
-        "box-control-module": "/zog/box_control/build_jobs.py",
-        "image-build-module": "/zog/image_build/box_control_adapter.py",
-    }
+    required_modules = _module_suffixes(_profile)
     selected = {}
     for role, suffix in required_modules.items():
         matches = [record for record in inventory
@@ -508,7 +522,7 @@ def verify_module_record_bindings(selection, *, _profile=None):
     validate(selection, _profile=_profile)
     named = {entry["role"]: entry for entry in selection["files"]}
     aggregate = named.get("zog-record")
-    for module_role, suffix in MODULE_PATH_SUFFIXES.items():
+    for module_role, suffix in _module_suffixes(_profile).items():
         module = named[module_role]
         record_role = "zog-record" if aggregate else module_role.removesuffix("-module") + "-record"
         record = named[record_role]
@@ -533,6 +547,11 @@ def verify_module_record_bindings(selection, *, _profile=None):
                 or matches[0][1] != "sha256=" + encoded
                 or matches[0][2] != str(module["size"])):
             raise RuntimeHold("installed " + module_role + " differs from distribution RECORD")
+    if _profile == "fonts":
+        # Bind the actual installed fifth module to its separately named RECORD.
+        # Do not use the packaging runner's reference RECORD hash as a native hash.
+        module = named["build-record-module"]
+        _read_fixed(module["path"], module["sha256"], module["size"])
     return True
 
 
