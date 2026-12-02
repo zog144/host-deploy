@@ -99,12 +99,24 @@ def _under(path, directory):
     return path.startswith(directory + "/")
 
 
-def validate(selection):
+def _profile_pins(profile):
+    if profile is None:
+        return {"schema": SCHEMA, "sources": SELECTED_SOURCES, "lane": "gateway-first-fonts-runtime"}
+    from .compiler_release_profiles import pins
+    return pins(profile)
+
+
+def validate(selection, *, _profile=None):
     """Validate reviewed source pins and immutable install/rollback selection."""
-    _exact(selection, {"schema", "contract", "release_id", "sources",
-                       "service", "rollback", "composition", "files", "installed_tree_sha256",
-                       "lane"}, "selection")
-    if selection["schema"] != SCHEMA or selection["contract"] != CONTRACT:
+    selected = _profile_pins(_profile)
+    fields = {"schema", "contract", "release_id", "sources",
+              "service", "rollback", "composition", "files", "installed_tree_sha256", "lane"}
+    if _profile is not None:
+        fields.add("wheelhouse_manifest_sha256")
+    _exact(selection, fields, "selection")
+    if _profile is not None and selection["wheelhouse_manifest_sha256"] != selected["manifest_sha256"]:
+        raise RuntimeHold("wheelhouse manifest differs from selected package")
+    if selection["schema"] != selected["schema"] or selection["contract"] != CONTRACT:
         raise RuntimeHold("unsupported versioned inherited-identity contract")
     release = selection["release_id"]
     if type(release) is not str or _ID.fullmatch(release) is None:
@@ -116,7 +128,7 @@ def validate(selection):
         if type(source["revision"]) is not str or _GIT.fullmatch(source["revision"]) is None:
             raise RuntimeHold("invalid " + role + " immutable Git commit")
         _hash(source["source_tree_sha256"], role + " source tree")
-        if source != SELECTED_SOURCES[role]:
+        if source != selected["sources"][role]:
             raise RuntimeHold("selected " + role + " source revision or tree SHA256 differs from pinned tuple")
     service = _exact(selection["service"], {"name", "staged_unit", "active_unit",
                                             "staged_sha256", "exec_start"},
@@ -183,7 +195,7 @@ def validate(selection):
         raise RuntimeHold("rollback runtime aliases selected version")
     lane = _exact(selection["lane"],
                   {"name", "specification_sha256", "enabled"}, "Fonts lane")
-    if lane["name"] != "gateway-first-fonts-runtime" or lane["enabled"] is not False:
+    if lane["name"] != selected["lane"] or lane["enabled"] is not False:
         raise RuntimeHold("Fonts lane must remain explicitly disabled")
     _hash(lane["specification_sha256"], "lane candidate specification")
     _hash(selection["installed_tree_sha256"], "selected version complete installed tree")
@@ -215,6 +227,13 @@ def validate(selection):
     record_roles = seen_names & (SEPARATE_RECORD_ROLES | AGGREGATE_RECORD_ROLES)
     if record_roles not in (SEPARATE_RECORD_ROLES, AGGREGATE_RECORD_ROLES):
         raise RuntimeHold("installed distribution RECORD closure is incomplete")
+    if _profile is not None:
+        if record_roles != SEPARATE_RECORD_ROLES:
+            raise RuntimeHold("profile requires separate component wheel RECORDs")
+        for item in files:
+            expected = selected["modules"].get(item["role"])
+            if expected is not None and any(item[k] != v for k,v in expected.items()):
+                raise RuntimeHold("critical module bytes differ from pinned wheelhouse")
     return selection
 
 
@@ -262,31 +281,31 @@ def source_tree_sha256(source):
     return {"revision": commit, "source_tree_sha256": _digest(inventory)}
 
 
-def inspect_sources(selection, checkouts):
+def inspect_sources(selection, checkouts, *, _profile=None):
     """Verify all three exact clean source revisions and tracked byte trees."""
-    validate(selection)
+    validate(selection, _profile=_profile)
     _exact(checkouts, COMPONENTS, "source checkout selection")
     if len({str(Path(path).resolve()) for path in checkouts.values()}) != 3:
         raise RuntimeHold("controller and producer sources must be distinct")
     for role in sorted(COMPONENTS):
         if source_tree_sha256(checkouts[role]) != selection["sources"][role]:
             raise RuntimeHold("reviewed " + role + " source revision or SHA256 differs")
-    return {"schema": SCHEMA, "status": "exact-source-bytes-verified",
-            "selection_sha256": selection_sha256(selection),
+    return {"schema": _profile_pins(_profile)["schema"], "status": "exact-source-bytes-verified",
+            "selection_sha256": selection_sha256(selection, _profile=_profile),
             "execution_authorized": False}
 
 
-def selection_sha256(selection):
-    return _digest(validate(selection))
+def selection_sha256(selection, *, _profile=None):
+    return _digest(validate(selection, _profile=_profile))
 
 
-def selection_bytes(selection):
+def selection_bytes(selection, *, _profile=None):
     """Deterministic reviewed selection; raw file digest remains separate."""
-    return (json.dumps(validate(selection), sort_keys=True, ensure_ascii=True,
+    return (json.dumps(validate(selection, _profile=_profile), sort_keys=True, ensure_ascii=True,
                        separators=(",", ":"), allow_nan=False) + chr(10)).encode("ascii")
 
 
-def load_reviewed_selection(path, expected_sha256):
+def load_reviewed_selection(path, expected_sha256, *, _profile=None):
     """Root-owned reviewed input; exact external selection hash is required.
 
     This only establishes the integrity of a locally selected manifest, not
@@ -321,8 +340,8 @@ def load_reviewed_selection(path, expected_sha256):
     if hashlib.sha256(raw).hexdigest() != expected_sha256:
         raise RuntimeHold("selected manifest bytes differ from externally approved digest")
     try:
-        selected = validate(json.loads(raw))
-        if raw != selection_bytes(selected):
+        selected = validate(json.loads(raw), _profile=_profile)
+        if raw != selection_bytes(selected, _profile=_profile):
             raise RuntimeHold("reviewed selection file is not canonical")
         if Path(path).name != selected["release_id"] + ".json":
             raise RuntimeHold("reviewed selection filename differs from release")
@@ -414,7 +433,7 @@ def _retained_tree_sha256(root):
     return _digest(_retained_tree_inventory(root))
 
 
-def capture_installed_inventory(release_id):
+def capture_installed_inventory(release_id, *, _profile=None):
     """Read-only, root-owned evidence from a *real* staged versioned runtime.
 
     Do not assume module/RECORD paths or invent installed hashes before they
@@ -449,10 +468,17 @@ def capture_installed_inventory(release_id):
     # The integrated 'zog' distribution may have one aggregate RECORD, while
     # separately packaged components have multiple RECORDs. Neither form
     # is presumed until exact installed bytes and dependency closure exist.
+    pinned = _profile_pins(_profile)
+    if _profile is not None:
+        for role, expected in pinned["modules"].items():
+            if any(selected[role][k] != v for k,v in expected.items()):
+                raise RuntimeHold("captured critical module differs from pinned wheelhouse")
     return {
         "schema": "zog-first-fonts-staged-installed-inventory-v1",
         "release_id": release_id,
-        "sources": SELECTED_SOURCES,
+        "sources": pinned["sources"],
+        **({"profile": _profile, "expected_wheelhouse_manifest_sha256": pinned["manifest_sha256"]}
+           if _profile is not None else {}),
         "installed_tree_sha256": _digest(inventory),
         "modules": {
             role: {"path": str(root / file["path"]), "size": file["size"],
@@ -472,14 +498,14 @@ def capture_installed_inventory(release_id):
     }
 
 
-def verify_module_record_bindings(selection):
+def verify_module_record_bindings(selection, *, _profile=None):
     """Verify each pinned critical module is attested inside its installed RECORD.
 
     A matching RECORD *file hash* alone is insufficient: a stale RECORD could
     describe different installed modules. Both combined Zog and distinct
     component distributions are supported, but partial/mixed records HOLD.
     """
-    validate(selection)
+    validate(selection, _profile=_profile)
     named = {entry["role"]: entry for entry in selection["files"]}
     aggregate = named.get("zog-record")
     for module_role, suffix in MODULE_PATH_SUFFIXES.items():
@@ -510,13 +536,13 @@ def verify_module_record_bindings(selection):
     return True
 
 
-def inspect_installed(selection, *, phase="staged", transaction_guard=False):
+def inspect_installed(selection, *, phase="staged", transaction_guard=False, _profile=None):
     """Read only. Require old unit live before switch, selected unit after switch.
 
     This function does not run systemctl, create a unit, switch its target,
     start/stop a service or authorize a build.
     """
-    validate(selection)
+    validate(selection, _profile=_profile)
     if phase not in {"staged", "selected"}:
         raise RuntimeHold("unknown service selection phase")
     if type(transaction_guard) is not bool or (transaction_guard and phase != "selected"):
@@ -617,15 +643,15 @@ def inspect_installed(selection, *, phase="staged", transaction_guard=False):
         raise RuntimeHold("selected ExecStart executable absent from installed-byte inventory")
     for item in selection["files"]:
         _read_fixed(item["path"], item["sha256"], item["size"])
-    verify_module_record_bindings(selection)
+    verify_module_record_bindings(selection, _profile=_profile)
     selected_root = RELEASES + "/" + selection["release_id"]
     if _retained_tree_sha256(selected_root) != selection["installed_tree_sha256"]:
         raise RuntimeHold("selected full installed tree differs from reviewed bytes")
     # Full selected and retained runtime tree bytes are independently read
     # back, in addition to each named module/RECORD and service unit.
-    return {"schema": SCHEMA, "status": "installed-byte-selection-verified",
+    return {"schema": _profile_pins(_profile)["schema"], "status": "installed-byte-selection-verified",
             "phase": phase, "release_id": selection["release_id"],
-            "selection_sha256": selection_sha256(selection),
+            "selection_sha256": selection_sha256(selection, _profile=_profile),
             "source_revisions": {k: v["revision"] for k, v in selection["sources"].items()},
             "rollback_preserved": True, "fonts_lane_enabled": False,
             "startup_guard_verified": transaction_guard,
@@ -746,7 +772,7 @@ def _root_control_peer_evidence(*, project_root, build_root_id, job_id,
 
 
 def inspect_child_identity(selection, *, project_root, build_root_id, job_id,
-                           pid, unit_cgroup, proc_root="/proc"):
+                           pid, unit_cgroup, proc_root="/proc", _profile=None):
     """Inspect the actual child using root-control's protected peer binding.
 
     No caller-supplied peer UID/GID, identity selector or 'trusted' boolean.
@@ -754,7 +780,9 @@ def inspect_child_identity(selection, *, project_root, build_root_id, job_id,
     binding selected by the pinned, installed controller. This function does
     not authorize execution, create a build, or change the Fonts lane.
     """
-    validate(selection)
+    validate(selection, _profile=_profile)
+    if _profile == "r5":
+        raise RuntimeHold("R5 profile is release recovery only, not child execution")
     if (type(pid) is not int or pid <= 1
             or type(unit_cgroup) is not str or not unit_cgroup.startswith("/")
             or ".." in unit_cgroup.split("/") or not unit_cgroup.endswith(".service")):
@@ -801,7 +829,7 @@ def inspect_child_identity(selection, *, project_root, build_root_id, job_id,
         raise RuntimeHold("actual compiler child is not bound to authenticated root-control peer")
     return {"schema": "zog-fonts-inherited-child-observation-v2",
             "status": "kernel-child-identity-verified",
-            "selection_sha256": selection_sha256(selection),
+            "selection_sha256": selection_sha256(selection, _profile=_profile),
             "pid": pid, "start_time_ticks": started,
             "real_uid": first["Uid"][0], "effective_uid": uid,
             "saved_uid": first["Uid"][2], "fs_uid": first["Uid"][3],
