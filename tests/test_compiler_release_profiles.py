@@ -1,0 +1,169 @@
+"""Fixed independent R5/Fonts profile selections; no live controller activation."""
+import base64
+import copy
+import hashlib
+import os
+from pathlib import Path
+import zipfile
+
+import pytest
+
+from zog.host_deploy import fonts_versioned_runtime as boot_a
+from zog.host_deploy import r5_versioned_runtime as r5
+from zog.host_deploy import native_fonts_versioned_runtime as fonts
+from zog.host_deploy import compiler_release_profiles as packages
+from test_fonts_versioned_runtime import fixture_selection
+
+PROFILES = {"r5":r5, "fonts":fonts}
+ROLES = ("root-control","box-control","image-build")
+PATHS = {"root-control":"src/zog/root_control/build.py",
+         "box-control":"box-control/src/zog/box_control/build_jobs.py",
+         "image-build":"src/zog/image_build/box_control_adapter.py"}
+
+
+def selection(tmp_path, monkeypatch, name):
+    value, *_ = fixture_selection(tmp_path, monkeypatch)
+    p = packages.pins(name)
+    value.update(schema=p["schema"],sources=p["sources"],
+                 wheelhouse_manifest_sha256=p["manifest_sha256"])
+    value["lane"]["name"] = p["lane"]
+    for row in value["files"]:
+        if row["role"] in p["modules"]:
+            row.update(p["modules"][row["role"]])
+    return value
+
+
+@pytest.mark.parametrize("name",PROFILES)
+def test_fixed_selection_rejects_every_cross_profile_source_mix(tmp_path,monkeypatch,name):
+    verifier=PROFILES[name]
+    other="fonts" if name=="r5" else "r5"
+    value=selection(tmp_path,monkeypatch,name)
+    assert verifier.validate(value)==value
+    assert verifier.selection_sha256(value)==hashlib.sha256(verifier.selection_bytes(value).rstrip(b"\n")).hexdigest()
+    assert verifier.SELECTED_SOURCES==packages.pins(name)["sources"]
+    for mask in range(1,8):
+        mixed=copy.deepcopy(value)
+        for i,role in enumerate(ROLES):
+            if mask & (1<<i):
+                mixed["sources"][role]=packages.pins(other)["sources"][role]
+        with pytest.raises(boot_a.RuntimeHold,match="pinned tuple"):
+            verifier.validate(mixed)
+    with pytest.raises(boot_a.RuntimeHold):
+        PROFILES[other].validate(value)
+    with pytest.raises(boot_a.RuntimeHold):
+        boot_a.validate(value)
+    for role in ROLES:
+        altered=copy.deepcopy(value)
+        entry=next(x for x in altered["files"] if x["role"]==role+"-module")
+        entry["sha256"]="f"*64
+        with pytest.raises(boot_a.RuntimeHold,match="critical module"):
+            verifier.validate(altered)
+    altered=copy.deepcopy(value)
+    altered["wheelhouse_manifest_sha256"]=packages.pins(other)["manifest_sha256"]
+    with pytest.raises(boot_a.RuntimeHold,match="wheelhouse manifest"):
+        verifier.validate(altered)
+    altered=copy.deepcopy(value);altered["lane"]["enabled"]=True
+    with pytest.raises(boot_a.RuntimeHold):
+        verifier.validate(altered)
+    with pytest.raises(TypeError):
+        verifier.validate(value,_profile=other)
+
+
+def test_r5_has_no_child_admission(tmp_path,monkeypatch):
+    value=selection(tmp_path,monkeypatch,"r5")
+    assert not hasattr(r5,"inspect_child_identity")
+    with pytest.raises(boot_a.RuntimeHold,match="release recovery only"):
+        boot_a.inspect_child_identity(value,project_root="/disposable",build_root_id="a"*32,
+            job_id="b"*32,pid=2,unit_cgroup="/system.slice/test.service",_profile="r5")
+
+
+def test_boot_a_selection_unchanged(tmp_path,monkeypatch):
+    value,*_=fixture_selection(tmp_path,monkeypatch)
+    assert boot_a.validate(value)==value
+    assert boot_a.SELECTED_SOURCES["image-build"]["revision"]=="3451012aa81f0630b2326035613f2e55df0a2c7d"
+    for verifier in PROFILES.values():
+        with pytest.raises(boot_a.RuntimeHold):
+            verifier.validate(value)
+
+
+def companions():
+    value=os.environ.get("ZOG_COMPILER_PROFILE_CHECKOUTS")
+    if not value:
+        pytest.skip("exact profile checkouts not supplied")
+    return Path(value)
+
+
+@pytest.mark.parametrize("name",PROFILES)
+def test_actual_clean_source_checkouts_and_cross_mix(tmp_path,monkeypatch,name):
+    root=companions()
+    verifier=PROFILES[name]
+    other="fonts" if name=="r5" else "r5"
+    value=selection(tmp_path,monkeypatch,name)
+    selected={role:root/name/role for role in ROLES}
+    assert verifier.inspect_sources(value,selected)["execution_authorized"] is False
+    for role in ROLES:
+        mixed=selected|{role:root/other/role}
+        with pytest.raises(boot_a.RuntimeHold,match="source revision or SHA256 differs"):
+            verifier.inspect_sources(value,mixed)
+
+
+@pytest.mark.skipif(os.geteuid()!=0,reason="root-owned disposable inventory")
+@pytest.mark.parametrize("name",PROFILES)
+def test_actual_critical_module_record_and_capture(tmp_path,monkeypatch,name):
+    root=companions()
+    verifier=PROFILES[name]
+    value=selection(tmp_path,monkeypatch,name)
+    for role in ROLES:
+        module=next(x for x in value["files"] if x["role"]==role+"-module")
+        record=next(x for x in value["files"] if x["role"]==role+"-record")
+        data=(root/name/role/PATHS[role]).read_bytes()
+        assert hashlib.sha256(data).hexdigest()==module["sha256"]
+        assert len(data)==module["size"]
+        Path(module["path"]).write_bytes(data)
+        relative=Path(module["path"]).relative_to(Path(record["path"]).parent.parent).as_posix()
+        digest=base64.urlsafe_b64encode(bytes.fromhex(module["sha256"])).decode().rstrip("=")
+        raw=f"{relative},sha256={digest},{len(data)}\n".encode()
+        Path(record["path"]).write_bytes(raw)
+        record.update(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw))
+    value["installed_tree_sha256"]=boot_a._retained_tree_sha256(Path(boot_a.RELEASES)/value["release_id"])
+    assert verifier.verify_module_record_bindings(value)
+    evidence=verifier.capture_installed_inventory(value["release_id"])
+    assert evidence["sources"]==verifier.SELECTED_SOURCES
+    assert evidence["expected_wheelhouse_manifest_sha256"]==verifier.WHEELHOUSE_MANIFEST_SHA256
+    assert evidence["installed_tree_sha256"]==value["installed_tree_sha256"]
+    assert evidence["execution_authorized"] is False
+    other=fonts if name=="r5" else r5
+    with pytest.raises(boot_a.RuntimeHold,match="critical module"):
+        other.capture_installed_inventory(value["release_id"])
+
+
+@pytest.mark.parametrize("name",PROFILES)
+def test_actual_selected_artifact_and_mixed_bundle(tmp_path,name):
+    directory=os.environ.get("ZOG_COMPILER_PROFILE_ARTIFACTS")
+    if not directory:
+        pytest.skip("exact selected downloaded artifacts not supplied")
+    verifier=PROFILES[name]
+    other="fonts" if name=="r5" else "r5"
+    p=packages.pins(name);foreign=packages.pins(other)
+    archive=Path(directory)/f"github-actions-artifact-{p['artifact_id']}.zip"
+    foreign_archive=Path(directory)/f"github-actions-artifact-{foreign['artifact_id']}.zip"
+    result=verifier.verify_artifact(archive)
+    assert result["hashed_wheel_record_members"]==(222 if name=="r5" else 213)
+    assert result["execution_authorized"] is False
+    with pytest.raises(ValueError,match="Artifact differs"):
+        verifier.verify_artifact(foreign_archive)
+    with zipfile.ZipFile(archive) as source:
+        source.extractall(tmp_path)
+    assert verifier.verify_wheelhouse(tmp_path)==result
+    with zipfile.ZipFile(foreign_archive) as source:
+        (tmp_path/"wheels/root_control-0.1.0-py3-none-any.whl").write_bytes(
+            source.read("wheels/root_control-0.1.0-py3-none-any.whl"))
+    with pytest.raises(ValueError,match="Wheel bytes differ"):
+        verifier.verify_wheelhouse(tmp_path)
+
+
+def test_manifest_pin_is_not_supplied_by_caller(tmp_path):
+    (tmp_path/"wheels").mkdir()
+    (tmp_path/"manifest.json").write_text('{"profile":"r5"}')
+    with pytest.raises(ValueError,match="manifest differs"):
+        r5.verify_wheelhouse(tmp_path)
