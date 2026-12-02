@@ -1,5 +1,7 @@
 """Offline use of the real adoption publisher and lifetime decision API."""
 import json
+import os
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -194,25 +196,123 @@ def test_projected_without_receipt_held(case):
 
 @pytest.mark.parametrize('boundary',['receipt','host'])
 def test_rename_completed_before_barrier_failure(case,monkeypatch,boundary,tmp_path):
-    real=decision.save
-    name=decision.RECEIPT if boundary=='receipt' else 'host.json'
-    def fail(path,value):
-        real(path,value)
-        if path.name==name:
-            raise OSError('rename visible but barrier uncertain')
+    receipt_path=case.target/decision.RECEIPT
+    host_path=case.target/'host.json'
+    name=receipt_path.name if boundary=='receipt' else host_path.name
+    real_replace=os.replace
+    real_fsync=os.fsync
+    events=[]
+    pending=None
+    armed=True
+
+    def identity(st):
+        return st.st_dev, st.st_ino
+
+    def replace(source,dest,*args,**kwargs):
+        nonlocal pending
+        result=real_replace(source,dest,*args,**kwargs)
+        if Path(dest) in (receipt_path,host_path):
+            pending=Path(dest).name
+            events.append(('rename',pending))
+        return result
+
+    def fsync(fd):
+        nonlocal pending,armed
+        actual=identity(os.fstat(fd))
+        if actual==identity(case.target.stat()):
+            # Inject at the actual directory fsync, AFTER os.replace and
+            # BEFORE any successful directory barrier for that rename.
+            if armed and pending==name:
+                assert (case.target/name).is_file()
+                events.append(('failed-directory-sync',pending))
+                armed=False
+                raise OSError('rename visible but directory barrier failed')
+            real_fsync(fd)
+            events.append(('sync','directory'))
+            pending=None
+            return
+        real_fsync(fd)
+        for path in (receipt_path,host_path):
+            if path.exists() and actual==identity(path.stat()):
+                events.append(('sync',path.name))
+
     with monkeypatch.context() as patch:
-        patch.setattr(decision,'save',fail)
-        with pytest.raises(OSError,match='barrier'):
+        patch.setattr(os,'replace',replace)
+        patch.setattr(os,'fsync',fsync)
+        with pytest.raises(OSError,match='directory barrier'):
             run(case)
-    receipt=(case.target/decision.RECEIPT).read_bytes()
-    if boundary=='receipt':
-        assert (case.target/'host.json').read_bytes()==case.old
-        with pytest.raises(ValueError):
-            checkpoint.export(case.target,tmp_path/'incomplete.zip')
-    else:
-        assert run(case,status_only=True)['phase']=='applied'
-    assert run(case)['phase']=='applied'
-    assert (case.target/decision.RECEIPT).read_bytes()==receipt
+        assert not armed
+        assert events[-2:]==[('rename',name),('failed-directory-sync',name)]
+        receipt=receipt_path.read_bytes()
+        receipt_inode=identity(receipt_path.stat())
+        host_before=host_path.read_bytes()
+        host_inode=identity(host_path.stat())
+        if boundary=='receipt':
+            assert host_before==case.old
+            assert ('rename','host.json') not in events
+            assert run(case,status_only=True)['phase']=='prepared'
+            with pytest.raises(ValueError):
+                checkpoint.export(case.target,tmp_path/'incomplete.zip')
+        else:
+            assert run(case,status_only=True)['phase']=='applied'
+            assert json.loads(host_before)['lifetime']=='persistent'
+        # Status reads consistency; it does not complete the failed barrier.
+        assert events[-1]==('failed-directory-sync',name)
+        events.clear()
+        case.calls.clear()
+        assert run(case)['phase']=='applied'
+        if boundary=='receipt':
+            assert case.calls==['cloud','probe','cloud']
+            assert events==[('sync',receipt_path.name),('sync','directory'),
+                            ('rename','host.json'),('sync','directory')]
+        else:
+            assert case.calls==[]
+            assert events==[('sync',receipt_path.name),('sync','host.json'),
+                            ('sync','directory')]
+            assert host_path.read_bytes()==host_before
+            assert identity(host_path.stat())==host_inode
+        assert receipt_path.read_bytes()==receipt
+        assert identity(receipt_path.stat())==receipt_inode
+    unchanged(case)
+
+
+def test_noncanonical_adoption_checkpoint_round_trip(case,tmp_path):
+    # Original, valid JSON may have been saved by a different producer.
+    # Format before the lifetime decision so the actual raw hashes are bound.
+    for name,options in (
+        ('workspace.json',dict(sort_keys=True,separators=(',',':'))),
+        ('adoption.json',dict(sort_keys=True,indent=4)),
+    ):
+        path=case.target/name
+        value=json.loads(path.read_bytes())
+        raw=(' \n'+json.dumps(value,**options)+'\n\t').encode()
+        assert raw!=path.read_bytes()
+        path.write_bytes(raw)
+        case.original[path]=raw
+    case.value['adoption_sha256']=decision.sha(case.original[case.target/'adoption.json'])
+    result=run(case)
+    binding=result['receipt']['binding']
+    assert binding['workspace_sha256']==decision.sha(case.original[case.target/'workspace.json'])
+    assert binding['decision']['adoption_sha256']==decision.sha(case.original[case.target/'adoption.json'])
+    archive=tmp_path/'checkpoint.zip'
+    checkpoint.export(case.target,archive)
+    restored=tmp_path/'restored'
+    checkpoint.restore(archive,restored)
+    reexport=tmp_path/'reexport.zip'
+    checkpoint.export(restored,reexport)
+    with zipfile.ZipFile(archive) as before, zipfile.ZipFile(reexport) as after:
+        original=json.loads(before.read('checkpoint.json'))
+        repeated=json.loads(after.read('checkpoint.json'))
+        assert original['files']==repeated['files']
+        assert set(before.namelist())==set(after.namelist())
+        for name,digest in original['files'].items():
+            assert before.read(name)==after.read(name)==(restored/name).read_bytes()
+            assert decision.sha(after.read(name))==digest
+    # Portable bytes do not confer Gateway custody; no owner record is exported.
+    assert not (restored/'gateway-owner.json').exists()
+    workspace=json.loads((restored/'workspace.json').read_bytes())
+    config=json.loads((restored/'host.json').read_bytes())
+    assert jobs.workspace_lifetime(restored,workspace,config)==('persistent',None,None)
     unchanged(case)
 
 

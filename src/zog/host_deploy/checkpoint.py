@@ -193,6 +193,16 @@ def export(directory, output, handoff=False):
         return {'checkpoint': str(output), 'workspace_id': workspace['workspace_id'], 'retired': (root/'retired.json').exists()}
 
 
+def _stage_file(path, data):
+    """Write validated archive bytes into a private, unpublished tree."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'wb') as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def restore(archive, directory):
     target = Path(directory).absolute()
     if target.exists():
@@ -217,10 +227,20 @@ def restore(archive, directory):
     staging = Path(tempfile.mkdtemp(prefix='.restore-', dir=target.parent))
     try:
         for name, data in files.items():
-            save(staging/name, json.loads(data))
-        descriptor = os.open(staging, os.O_DIRECTORY)
-        try: os.fsync(descriptor)
-        finally: os.close(descriptor)
+            _stage_file(staging/name, data)
+        # The receipt binds actual JSON bytes, not just decoded values.
+        # Read back from disk and repeat validation before publishing.
+        staged = {name: (staging/name).read_bytes() for name in files}
+        if staged != files:
+            raise ValueError('Staged checkpoint bytes differ from validated archive')
+        if validate(staged) != workspace:
+            raise ValueError('Staged checkpoint identity mismatch')
+        # File contents were synced by _stage_file. Sync nested directory
+        # entries before their parents and the final destination rename.
+        for folder, _, _ in os.walk(staging, topdown=False):
+            descriptor = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try: os.fsync(descriptor)
+            finally: os.close(descriptor)
         # Reserve the target without replacing any pre-existing destination.
         target.mkdir(mode=0o700)
         try:
