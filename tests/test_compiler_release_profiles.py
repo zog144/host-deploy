@@ -3,6 +3,8 @@ import base64
 import copy
 import hashlib
 import os
+import json
+import shutil
 from pathlib import Path
 import zipfile
 
@@ -23,7 +25,38 @@ PATHS = {"root-control":"src/zog/root_control/build.py",
 
 
 def selection(tmp_path, monkeypatch, name):
-    value, *_ = fixture_selection(tmp_path, monkeypatch)
+    value, saved_runtime, active, saved_unit, _ = fixture_selection(tmp_path, monkeypatch)
+    # Candidate-specific receipt for a genuine sibling predecessor.
+    original = Path(boot_a.RELEASES)/("b"*32)
+    Path(value["rollback"]["original_runtime"]).rename(original)
+    exe = original/"bin/controller"
+    exe.parent.mkdir()
+    exe.write_bytes(b"old controller")
+    exe.chmod(0o755)
+    shutil.rmtree(saved_runtime)
+    retained = saved_runtime.parent/"previous-runtime"
+    shutil.copytree(original,retained)
+    raw = ("[Service]\nExecStart="+str(exe)+"\n").encode()
+    active.write_bytes(raw); saved_unit.write_bytes(raw)
+    inventory = boot_a.legacy_rollback.inventory(tmp_path,original)
+    comp=value["composition"]
+    comp["original_fragment"].update(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw))
+    comp["original_effective"]["ExecStart"][0].update(path=str(exe),argv=str(exe))
+    rb=value["rollback"]
+    rb.update(original_runtime=str(original),saved_runtime_root=str(retained),
+              unit_sha256=hashlib.sha256(raw).hexdigest(),
+              runtime_tree_sha256=inventory["tree_sha256"],
+              legacy_inventory_sha256=inventory["inventory_sha256"])
+    receipt={"schema":"zog-compiler-controller-versioned-installer-v1",
+             "release_id":value["release_id"],"service":value["service"]["name"],
+             "original_fragment":comp["original_fragment"],"original_dropins":comp["original_dropins"],
+             "original_loaded_properties":comp["original_effective"],"original_loaded_process_metadata":{}}
+    for key in ("original_runtime","unit_sha256","runtime_tree_sha256","legacy_inventory_schema",
+                "legacy_inventory_sha256","python_interpreter_chain"):
+        receipt[key]=rb[key]
+    raw=json.dumps(receipt,sort_keys=True).encode()
+    (retained.parent/"preservation.json").write_bytes(raw)
+    rb["preservation_sha256"]=hashlib.sha256(raw).hexdigest()
     p = packages.pins(name)
     value.update(schema=p["schema"],sources=p["sources"],
                  wheelhouse_manifest_sha256=p["manifest_sha256"])

@@ -16,6 +16,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import shlex
 import subprocess
 
 from . import fonts_unit_composition as composition
@@ -117,6 +118,37 @@ def _record_roles(profile):
                      for role in _module_suffixes(profile))
 
 
+def _predecessor_path(selection):
+    """Fixed-profile path policy; receipt and live bytes are checked separately."""
+    old = _path(selection["rollback"]["original_runtime"], "original runtime")
+    candidate = Path(RELEASES) / selection["release_id"]
+    prior = Path(old)
+    if prior == candidate:
+        raise RuntimeHold("predecessor is the candidate itself")
+    if old != issuer_persistence.RETIRED_COMPILER_RUNTIME and not (
+            prior.parent == Path(RELEASES) and _ID.fullmatch(prior.name)):
+        raise RuntimeHold("predecessor is not a reviewed legacy compiler or immediate version sibling")
+    if prior == Path(RELEASES) or prior in candidate.parents or candidate in prior.parents:
+        raise RuntimeHold("predecessor aliases candidate tree")
+    starts = selection["composition"]["original_effective"]["ExecStart"]
+    if len(starts) != 1:
+        raise RuntimeHold("original effective ExecStart is ambiguous")
+    start = starts[0]
+    exe = _path(start["path"], "original effective executable")
+    try:
+        argv = shlex.split(start["argv"])
+    except ValueError as error:
+        raise RuntimeHold("original effective ExecStart argv is ambiguous") from error
+    if not argv or argv[0] != exe or not _under(exe, old):
+        raise RuntimeHold("original effective ExecStart does not belong to predecessor")
+    # A selected service must not retain the predecessor in its effective
+    # configuration. The old fragment alone may have an obsolete command.
+    for value in selection["composition"]["selected_effective"].values():
+        if old in str(value):
+            raise RuntimeHold("predecessor remains in selected effective unit")
+    return old
+
+
 def validate(selection, *, _profile=None):
     """Validate reviewed source pins and immutable install/rollback selection."""
     selected = _profile_pins(_profile)
@@ -179,11 +211,16 @@ def validate(selection, *, _profile=None):
     except (composition.CompositionHold,
             issuer_persistence.IssuerPersistenceHold) as error:
         raise RuntimeHold(str(error)) from error
-    rollback = _exact(selection["rollback"],
-                      {"saved_unit", "unit_sha256", "saved_runtime_root",
+    rollback_fields = {"saved_unit", "unit_sha256", "saved_runtime_root",
                        "runtime_tree_sha256", "original_runtime",
                        "legacy_inventory_schema", "legacy_inventory_sha256",
-                       "python_interpreter_chain"}, "rollback selection")
+                       "python_interpreter_chain"}
+    if _profile is not None:
+        rollback_fields.add("preservation_sha256")
+    rollback = _exact(selection["rollback"], rollback_fields, "rollback selection")
+    if _profile is not None:
+        _hash(rollback["preservation_sha256"], "externally reviewed preservation receipt SHA256")
+        _predecessor_path(selection)
     if (_path(rollback["saved_unit"], "rollback unit") !=
             ROLLBACK + "/" + release + "/" + service["name"]):
         raise RuntimeHold("rollback unit location differs")
@@ -191,6 +228,8 @@ def validate(selection, *, _profile=None):
     saved_root = _path(rollback["saved_runtime_root"], "rollback runtime")
     if not _under(saved_root, ROLLBACK + "/" + release):
         raise RuntimeHold("old runtime must be retained in separate rollback custody")
+    if _profile is not None and saved_root != ROLLBACK + "/" + release + "/previous-runtime":
+        raise RuntimeHold("preserved predecessor copy location differs")
     _hash(rollback["runtime_tree_sha256"], "rollback runtime inventory")
     if rollback["legacy_inventory_schema"] != legacy_rollback.SCHEMA:
         raise RuntimeHold("unknown legacy rollback inventory format")
@@ -555,6 +594,125 @@ def verify_module_record_bindings(selection, *, _profile=None):
     return True
 
 
+def _protected_predecessor_tree(path, *, scope):
+    """Trusted local root custody, no directory or nested mount aliases."""
+    path, scope = Path(path), Path(scope)
+    if path != scope and not path.is_relative_to(scope):
+        raise RuntimeHold("predecessor tree outside protected scope")
+    try:
+        for directory in (path, *path.parents):
+            if directory.is_symlink():
+                raise RuntimeHold("linked predecessor directory or ancestor")
+            if directory == scope or directory.is_relative_to(scope):
+                info = directory.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                        or info.st_gid != 0 or info.st_mode & 0o022):
+                    raise RuntimeHold("predecessor directory is not protected")
+        # Reject mountpoints at or below each runtime, including bind mounts.
+        # The containing storage root may itself be a legitimate mount.
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            fields = line.split()
+            if len(fields) < 10 or "-" not in fields:
+                raise RuntimeHold("invalid mount topology")
+            mount = Path(re.sub(r"\\([0-7]{3})",
+                                lambda m: chr(int(m[1], 8)), fields[4]))
+            if mount == path or mount.is_relative_to(path):
+                raise RuntimeHold("mounted or aliased predecessor runtime")
+    except OSError as error:
+        raise RuntimeHold("cannot establish protected predecessor directory custody") from error
+
+
+def _verify_predecessor_receipt(selection):
+    """Bind the actual preservation receipt to the externally reviewed selection.
+
+    This never accepts a caller-provided receipt object or a guessed retiring
+    path. The receipt is candidate-specific and remains unchanged on rollback.
+    """
+    rollback, comp, service = (selection[k] for k in ("rollback", "composition", "service"))
+    old = Path(_predecessor_path(selection))
+    candidate = Path(RELEASES) / selection["release_id"]
+    backup = Path(ROLLBACK) / selection["release_id"]
+    saved = Path(rollback["saved_runtime_root"])
+    for path, scope in ((old, Path(RELEASES) if old.parent == Path(RELEASES) else old.parent),
+                        (candidate, Path(RELEASES)), (saved, Path(ROLLBACK)),
+                        (backup, Path(ROLLBACK))):
+        _protected_predecessor_tree(path, scope=scope)
+    if old.samefile(candidate) or old.samefile(saved) or candidate.samefile(saved):
+        raise RuntimeHold("predecessor aliases candidate or rollback copy")
+    path = backup / "preservation.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_gid != 0
+                    or st.st_nlink != 1 or st.st_mode & 0o022
+                    or not 0 < st.st_size <= 1024 * 1024):
+                raise RuntimeHold("unsafe protected preservation receipt")
+            raw = os.read(fd, st.st_size + 1)
+            current = path.lstat()
+            if len(raw) != st.st_size or (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size) != (
+                    current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size):
+                raise RuntimeHold("preservation receipt changed")
+        finally:
+            os.close(fd)
+        if hashlib.sha256(raw).hexdigest() != rollback["preservation_sha256"]:
+            raise RuntimeHold("preservation receipt differs from reviewed digest")
+        receipt = json.loads(raw)
+    except (OSError, ValueError, UnicodeError) as error:
+        raise RuntimeHold("cannot read protected preservation receipt") from error
+    expected = {"schema": "zog-compiler-controller-versioned-installer-v1",
+                "release_id": selection["release_id"], "service": service["name"],
+                "original_fragment": comp["original_fragment"],
+                "original_dropins": comp["original_dropins"]}
+    for key in ("original_runtime", "unit_sha256", "runtime_tree_sha256",
+                "legacy_inventory_schema", "legacy_inventory_sha256", "python_interpreter_chain"):
+        expected[key] = rollback[key]
+    if (type(receipt) is not dict or set(receipt) != set(expected) |
+            {"original_loaded_properties", "original_loaded_process_metadata"}
+            or any(receipt[k] != value for k, value in expected.items())):
+        raise RuntimeHold("foreign or mismatched predecessor preservation receipt")
+    props = receipt["original_loaded_properties"]
+    if (type(props) is not dict or set(props) != set(composition.KEYS)
+            or type(receipt["original_loaded_process_metadata"]) is not dict):
+        raise RuntimeHold("missing original manager evidence in preservation receipt")
+    for key, wanted in comp["original_effective"].items():
+        actual = props[key]
+        if key in ("Requires", "After"):
+            match = type(actual) is str and sorted(actual.split()) == sorted(wanted.split())
+        else:
+            match = actual == wanted
+        if not match:
+            raise RuntimeHold("predecessor receipt effective " + key + " differs")
+    # The executable itself must be a regular file in the protected original
+    # tree. Its bytes are included in the full legacy inventory below.
+    exe = Path(comp["original_effective"]["ExecStart"][0]["path"])
+    for parent in exe.parents:
+        if parent == old:
+            break
+        if parent.is_symlink():
+            raise RuntimeHold("linked original executable ancestor")
+    try:
+        st = exe.lstat()
+    except OSError as error:
+        raise RuntimeHold("original effective executable unavailable") from error
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_gid != 0
+            or st.st_nlink != 1 or st.st_mode & 0o022 or not st.st_mode & 0o111):
+        raise RuntimeHold("original effective executable is not protected executable")
+    return str(old)
+
+
+def inspect_restored(selection, *, _profile=None):
+    """Read restored original service with the exact transaction guard retained.
+
+    Caller holds the installer transaction lock and keeps the service inactive.
+    No guard removal, startup authorization or service mutation occurs.
+    """
+    if _profile is None:
+        raise RuntimeHold("guarded restoration requires a fixed release profile")
+    return inspect_installed(selection, phase="restored", transaction_guard=True,
+                             _profile=_profile)
+
+
 def inspect_installed(selection, *, phase="staged", transaction_guard=False, _profile=None):
     """Read only. Require old unit live before switch, selected unit after switch.
 
@@ -562,15 +720,18 @@ def inspect_installed(selection, *, phase="staged", transaction_guard=False, _pr
     start/stop a service or authorize a build.
     """
     validate(selection, _profile=_profile)
-    if phase not in {"staged", "selected"}:
+    if phase not in ({"staged", "selected", "restored"} if _profile is not None else {"staged", "selected"}):
         raise RuntimeHold("unknown service selection phase")
-    if type(transaction_guard) is not bool or (transaction_guard and phase != "selected"):
-        raise RuntimeHold("persistent startup guard only valid for selected inspection")
+    if (type(transaction_guard) is not bool or (transaction_guard and phase == "staged")
+            or (phase == "restored" and not transaction_guard)):
+        raise RuntimeHold("invalid persistent startup guard inspection phase")
+    original_phase = phase != "selected"
+    predecessor = _verify_predecessor_receipt(selection) if _profile is not None else None
     service, rollback = selection["service"], selection["rollback"]
     _read_fixed(service["staged_unit"], service["staged_sha256"])
     old = _read_fixed(rollback["saved_unit"], rollback["unit_sha256"])
     current = _read_fixed(service["active_unit"], rollback["unit_sha256"]
-                          if phase == "staged" else service["staged_sha256"])
+                          if original_phase else service["staged_sha256"])
     if (old.st_dev, old.st_ino) == (current.st_dev, current.st_ino):
         raise RuntimeHold("rollback unit hardlinked to active service")
     try:
@@ -592,12 +753,12 @@ def inspect_installed(selection, *, phase="staged", transaction_guard=False, _pr
         composition.verify_fragment(rollback["saved_unit"], {
             **comp["original_fragment"], "path": rollback["saved_unit"]})
         composition.verify_fragment(service["active_unit"], (
-            comp["original_fragment"] if phase == "staged" else
+            comp["original_fragment"] if original_phase else
             {**comp["selected_fragment"], "path": service["active_unit"]}))
         composition.verify(staged_dir, comp["selected_dropins"])
         composition.verify(saved_dir, comp["original_dropins"])
         selected_original = comp[
-            "original_dropins" if phase == "staged" else "selected_dropins"]
+            "original_dropins" if original_phase else "selected_dropins"]
         if transaction_guard:
             guard = composition.verify_transaction_guard(
                 original_dir, selection["release_id"])
@@ -636,6 +797,7 @@ def inspect_installed(selection, *, phase="staged", transaction_guard=False, _pr
             selection,
             original_issuer_path.read_bytes() if has_issuer and original_issuer_path.is_file() else None,
             selected_issuer_path.read_bytes() if has_issuer and selected_issuer_path.is_file() else None,
+            _verified_retiring_runtime=predecessor,
         )
         loaded_evidence = None
         if service["active_unit"].startswith("/etc/systemd/system/"):
@@ -673,6 +835,8 @@ def inspect_installed(selection, *, phase="staged", transaction_guard=False, _pr
             "selection_sha256": selection_sha256(selection, _profile=_profile),
             "source_revisions": {k: v["revision"] for k, v in selection["sources"].items()},
             "rollback_preserved": True, "fonts_lane_enabled": False,
+            **({"predecessor_runtime": predecessor,
+                "preservation_sha256": rollback["preservation_sha256"]} if _profile is not None else {}),
             "startup_guard_verified": transaction_guard,
             "issuer_persistence": issuer_report,
             # systemd PID, timing and exit status are dynamic readback,

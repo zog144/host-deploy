@@ -35,6 +35,9 @@ def verify_module_record_bindings(*args, **kwargs):
 def inspect_installed(*args, **kwargs):
     return _core.inspect_installed(*args, _profile=PROFILE, **kwargs)
 
+def inspect_restored(selection):
+    return _core.inspect_restored(selection, _profile=PROFILE)
+
 def inspect_child_identity(*args, **kwargs):
     return _core.inspect_child_identity(*args, _profile=PROFILE, **kwargs)
 
