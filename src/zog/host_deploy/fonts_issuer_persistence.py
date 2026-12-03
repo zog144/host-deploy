@@ -156,7 +156,7 @@ def _runtime_prestart(command, old_root):
                  or any(_runtime_path(arg, old_root) for arg in argv)))
 
 
-def verify(selection, original_dropin, selected_dropin):
+def verify(selection, original_dropin, selected_dropin, *, _verified_retiring_runtime=None):
     """Verify the original and selected issuer restrictions independently.
 
     All bytes and manager properties are also verified by the general
@@ -190,7 +190,13 @@ def verify(selection, original_dropin, selected_dropin):
     # read-only paths for its *retiring runtime*. The issuer's drop-in
     # commands/paths are already required by _effective() in BOTH versions.
     # All other original protections must remain in the selected manager.
-    old_runtime = _retired_runtime(selection)
+    # The fixed-profile caller has already verified the actual protected
+    # receipt, canonical sibling, effective executable, and retained inventory.
+    # Historical callers retain the exact original constant policy.
+    old_runtime = (_retired_runtime(selection) if _verified_retiring_runtime is None
+                   else _verified_retiring_runtime)
+    require(old_runtime == selection["rollback"]["original_runtime"],
+            "verified retiring runtime differs from selection")
     retained_prestarts = [
         command for command in original_properties["ExecStartPre"]
         if not _runtime_prestart(command, old_runtime)
