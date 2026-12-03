@@ -800,14 +800,14 @@ def inspect_installed(selection, *, phase="staged", transaction_guard=False, _pr
             _verified_retiring_runtime=predecessor,
         )
         loaded_evidence = None
-        if service["active_unit"].startswith("/etc/systemd/system/"):
+        if _profile is not None or service["active_unit"].startswith("/etc/systemd/system/"):
             loaded_evidence = composition.verify_loaded(
                 service["name"], fragment=service["active_unit"],
                 names=[entry["name"] for entry in
                        (expected_active if transaction_guard else
-                        comp["original_dropins" if phase == "staged"
+                        comp["original_dropins" if original_phase
                              else "selected_dropins"])],
-                expected=comp["original_effective" if phase == "staged"
+                expected=comp["original_effective" if original_phase
                               else "selected_effective"])
     except (composition.CompositionHold,
             issuer_persistence.IssuerPersistenceHold) as error:

@@ -24,8 +24,8 @@ PATHS = {"root-control":"src/zog/root_control/build.py",
          "build-record":"src/zog/build_record/__init__.py"}
 
 
-def selection(tmp_path, monkeypatch, name):
-    value, saved_runtime, active, saved_unit, _ = fixture_selection(tmp_path, monkeypatch)
+def selection(tmp_path, monkeypatch, name, *, service_name="zog-root-control.service"):
+    value, saved_runtime, active, saved_unit, _ = fixture_selection(tmp_path, monkeypatch, service_name=service_name)
     # Candidate-specific receipt for a genuine sibling predecessor.
     original = Path(boot_a.RELEASES)/("b"*32)
     Path(value["rollback"]["original_runtime"]).rename(original)
@@ -148,12 +148,8 @@ def test_actual_clean_source_checkouts_and_cross_mix(tmp_path,monkeypatch,name):
             verifier.inspect_sources(value,mixed)
 
 
-@pytest.mark.skipif(os.geteuid()!=0,reason="root-owned disposable inventory")
-@pytest.mark.parametrize("name",PROFILES)
-def test_actual_critical_module_record_and_capture(tmp_path,monkeypatch,name):
-    root=companions()
+def install_fixture_modules(value, root, name):
     verifier=PROFILES[name]
-    value=selection(tmp_path,monkeypatch,name)
     for role in verifier.SELECTED_SOURCES:
         module=next(x for x in value["files"] if x["role"]==role+"-module")
         record=next(x for x in value["files"] if x["role"]==role+"-record")
@@ -167,6 +163,14 @@ def test_actual_critical_module_record_and_capture(tmp_path,monkeypatch,name):
         Path(record["path"]).write_bytes(raw)
         record.update(sha256=hashlib.sha256(raw).hexdigest(),size=len(raw))
     value["installed_tree_sha256"]=boot_a._retained_tree_sha256(Path(boot_a.RELEASES)/value["release_id"])
+
+@pytest.mark.skipif(os.geteuid()!=0,reason="root-owned disposable inventory")
+@pytest.mark.parametrize("name",PROFILES)
+def test_actual_critical_module_record_and_capture(tmp_path,monkeypatch,name):
+    root=companions()
+    verifier=PROFILES[name]
+    value=selection(tmp_path,monkeypatch,name)
+    install_fixture_modules(value, root, name)
     assert verifier.verify_module_record_bindings(value)
     evidence=verifier.capture_installed_inventory(value["release_id"])
     assert evidence["sources"]==verifier.SELECTED_SOURCES
@@ -256,3 +260,159 @@ def test_previous_run_artifact_refused(tmp_path,name,old_id):
         pytest.skip("previous exact artifact not supplied")
     with pytest.raises(ValueError,match="Artifact differs"):
         PROFILES[name].verify_artifact(path)
+
+
+def receipt_path(value):
+    return Path(value["rollback"]["saved_unit"]).parent/"preservation.json"
+
+
+def replace_receipt(value, body):
+    raw=json.dumps(body,sort_keys=True).encode()
+    receipt_path(value).write_bytes(raw)
+    value["rollback"]["preservation_sha256"]=hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize("name",PROFILES)
+@pytest.mark.parametrize("defect",["self","issuer","foreign","descendant","container","wrong-command"])
+def test_predecessor_path_policy(tmp_path,monkeypatch,name,defect):
+    value=selection(tmp_path,monkeypatch,name)
+    candidate=Path(boot_a.RELEASES)/value["release_id"]
+    old=Path(value["rollback"]["original_runtime"])
+    if defect=="wrong-command":
+        old=Path("/foreign/controller")
+    else:
+        value["rollback"]["original_runtime"]=str({
+            "self":candidate,"issuer":Path("/opt/zog/certbot-seed-oct21"),
+            "foreign":Path("/opt/zog/foreign-runtime"),"descendant":old/"venv",
+            "container":Path(boot_a.RELEASES)}[defect])
+        old=Path(value["rollback"]["original_runtime"])
+    exe=str(old/"bin/controller")
+    value["composition"]["original_effective"]["ExecStart"][0].update(path=exe,argv=exe)
+    with pytest.raises(boot_a.RuntimeHold,match="predecessor|original effective"):
+        PROFILES[name].validate(value)
+
+
+@pytest.mark.skipif(os.geteuid()!=0,reason="root-owned receipt fixture")
+@pytest.mark.parametrize("name",PROFILES)
+@pytest.mark.parametrize("defect",["foreign-release","foreign-runtime","foreign-service",
+                                  "changed-fragment","changed-dropins","wrong-properties",
+                                  "changed-inventory","changed-digest","linked-receipt",
+                                  "linked-directory","mount-alias"])
+def test_protected_receipt_refuses_mismatch(tmp_path,monkeypatch,name,defect):
+    value=selection(tmp_path,monkeypatch,name)
+    assert boot_a._verify_predecessor_receipt(value)==value["rollback"]["original_runtime"]
+    path=receipt_path(value)
+    body=json.loads(path.read_bytes())
+    if defect=="changed-digest":
+        path.write_bytes(path.read_bytes()+b" ")
+    elif defect=="linked-receipt":
+        path.rename(path.with_name("other.json"));path.symlink_to("other.json")
+    elif defect=="linked-directory":
+        old=Path(value["rollback"]["original_runtime"])
+        old.rename(old.with_name("c"*32));old.symlink_to(old.with_name("c"*32),target_is_directory=True)
+    elif defect=="mount-alias":
+        read_text=Path.read_text
+        old=value["rollback"]["original_runtime"]
+        def mountinfo(path,*args,**kwargs):
+            if path==Path("/proc/self/mountinfo"):
+                return read_text(path,*args,**kwargs)+"999 1 0:1 / "+old+" rw - tmpfs tmpfs rw\n"
+            return read_text(path,*args,**kwargs)
+        monkeypatch.setattr(Path,"read_text",mountinfo)
+    else:
+        key,replacement={
+            "foreign-release":("release_id","c"*32),
+            "foreign-runtime":("original_runtime","/opt/zog/foreign"),
+            "foreign-service":("service","zog-foreign.service"),
+            "changed-fragment":("original_fragment",{}),
+            "changed-dropins":("original_dropins",[{}]),
+            "wrong-properties":("original_loaded_properties",dict(body["original_loaded_properties"],
+                ExecStart=[dict(path="/foreign",argv="/foreign",flags=dict(ignore_errors="no",flags=""))])),
+            "changed-inventory":("legacy_inventory_sha256","f"*64),
+        }[defect]
+        body[key]=replacement
+        # Even an externally supplied digest of a foreign receipt cannot
+        # change the actual candidate, service, preserved composition or tree.
+        replace_receipt(value,body)
+    with pytest.raises(boot_a.RuntimeHold):
+        PROFILES[name].inspect_installed(value)
+
+
+@pytest.mark.skipif(os.geteuid()!=0,reason="root-owned issuer/rollback fixture")
+@pytest.mark.parametrize("name",PROFILES)
+def test_actual_predecessor_issuer_and_guarded_restore(tmp_path,monkeypatch,name):
+    root=companions()
+    verifier=PROFILES[name]
+    issuer=boot_a.issuer_persistence
+    value=selection(tmp_path,monkeypatch,name,service_name=issuer.COMPILER_UNIT)
+    comp=value["composition"]
+    rb=value["rollback"]
+    service=value["service"]
+    old=rb["original_runtime"]
+    original_raw=Path(rb["saved_unit"]).read_bytes()
+    selected_raw=Path(service["staged_unit"]).read_bytes()
+    raw=b"[Service]\nExecStartPre=/usr/bin/test -d /state/issuer\nReadOnlyPaths=/state/issuer\n"
+    meta=dict(name=issuer.ISSUER_DROPIN,sha256=hashlib.sha256(raw).hexdigest(),
+              size=len(raw),mode=0o644,uid=0,gid=0)
+    for key in ("original_dropins","selected_dropins"):
+        comp[key]=[meta.copy()]
+    active_dir=Path(service["active_unit"]+".d")
+    saved_dir=Path(rb["saved_unit"]+".d")
+    staged_dir=Path(service["staged_unit"]+".d")
+    for folder in (active_dir,saved_dir,staged_dir):
+        folder.mkdir()
+        (folder/issuer.ISSUER_DROPIN).write_bytes(raw)
+    prestart=dict(path="/usr/bin/test",argv="/usr/bin/test -d /state/issuer",
+                  flags=dict(ignore_errors="no",flags=""))
+    for phase in ("original_effective","selected_effective"):
+        comp[phase].update(ExecStartPre=[prestart.copy()],ReadOnlyPaths="/state/issuer",
+                           Requires="issuer.mount",After="issuer.mount")
+    # Original runtime-specific protection may retire; issuer protections cannot.
+    comp["original_effective"]["ReadOnlyPaths"]+=" "+old
+    extra=("[Service]\nReadOnlyPaths="+old+"\n").encode()
+    old_meta=dict(name="60-old.conf",sha256=hashlib.sha256(extra).hexdigest(),
+                  size=len(extra),mode=0o644,uid=0,gid=0)
+    comp["original_dropins"].insert(0,old_meta)
+    for folder in (active_dir,saved_dir):
+        (folder/"60-old.conf").write_bytes(extra)
+    receipt=json.loads(receipt_path(value).read_bytes())
+    receipt.update(original_dropins=comp["original_dropins"],
+                   original_loaded_properties=comp["original_effective"])
+    replace_receipt(value,receipt)
+    install_fixture_modules(value,root,name)
+    loaded=[]
+    def manager(service_name,*,fragment,names,expected):
+        assert service_name==service["name"] and fragment==service["active_unit"]
+        assert sorted(names)==sorted(p.name for p in active_dir.iterdir())
+        loaded.append((list(names),copy.deepcopy(expected)))
+        return {"process_metadata":{}}
+    monkeypatch.setattr(boot_a.composition,"verify_loaded",manager)
+    report=verifier.inspect_installed(value)
+    assert report["issuer_persistence"]["verified"] and report["predecessor_runtime"]==old
+    assert loaded[-1][1]==comp["original_effective"]
+    active=Path(service["active_unit"])
+    active.write_bytes(selected_raw)
+    (active_dir/"60-old.conf").unlink()
+    guard=active_dir/boot_a.composition.GUARD_NAME
+    guard.write_bytes(boot_a.composition.transaction_guard_bytes(value["release_id"]))
+    guard.chmod(0o644)
+    assert verifier.inspect_installed(value,phase="selected",transaction_guard=True)["startup_guard_verified"]
+    assert loaded[-1][1]==comp["selected_effective"]
+    active.write_bytes(original_raw)
+    (active_dir/"60-old.conf").write_bytes(extra)
+    report=verifier.inspect_restored(value)
+    assert report["phase"]=="restored" and report["startup_guard_verified"]
+    assert report["rollback_preserved"] and report["execution_authorized"] is False
+    assert loaded[-1][1]==comp["original_effective"]
+    assert boot_a.composition.GUARD_NAME in loaded[-1][0]
+    assert guard.exists() and receipt_path(value).exists()
+    with pytest.raises(boot_a.RuntimeHold):
+        verifier.inspect_installed(value,phase="staged")
+    guard.unlink()
+    with pytest.raises(boot_a.RuntimeHold,match="guard"):
+        verifier.inspect_restored(value)
+    guard.write_bytes(boot_a.composition.transaction_guard_bytes(value["release_id"]))
+    guard.chmod(0o644)
+    # A foreign original drop-in must not be treated as retirement.
+    (active_dir/issuer.ISSUER_DROPIN).write_bytes(b"changed issuer")
+    with pytest.raises(boot_a.RuntimeHold):
+        verifier.inspect_restored(value)
