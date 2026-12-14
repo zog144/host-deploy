@@ -1,0 +1,22 @@
+name: Protected compiler adoption authority source fixtures
+on:
+  pull_request:
+  push:
+    branches: [regular/protected-compiler-adoption-authority-20261214]
+permissions:
+  contents: read
+jobs:
+  authority:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.13']
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install pytest==8.4.2
+      - run: sudo env PYTHONPATH="$GITHUB_WORKSPACE/src" "$(command -v python)" -B -m pytest -q tests/test_compiler_adoption_authority.py
