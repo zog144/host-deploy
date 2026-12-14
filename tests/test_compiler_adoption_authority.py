@@ -164,3 +164,32 @@ def test_plan_publication_and_opening_lease(fixture):
     plan["compiler_lineage"]["approval_id"]="8"*64
     p.write_bytes(a.canonical(plan))
     with pytest.raises(a.AuthorityError,match="lineage differs"):auth.publish_plan(p,a.digest(p.read_bytes()))
+
+def test_mutation_fence_blocks_new_authority(fixture):
+    auth,path,sha,_,_=fixture
+    auth.prepare(path,sha);auth.complete()
+    with auth.mutation_fence():
+        assert not auth.current.exists()
+        assert auth.journal()["phase"]=="invalidated"
+        with pytest.raises(a.AuthorityError,match="busy"):a.Authority(auth.root).prepare(path,sha)
+
+def test_distinct_peer_and_outside_home_refused(fixture,monkeypatch):
+    auth,_,_,decision,_=fixture
+    with pytest.raises(a.AuthorityError,match="distinct owner/peer"):auth.compatible_identity(decision)
+    decision["owner_selection"]["controller_peer"]=decision["owner_selection"]["project_owner"]
+    monkeypatch.setattr(a.pwd,"getpwuid",lambda uid:SimpleNamespace(pw_dir="/home/approved-owner"))
+    with pytest.raises(a.AuthorityError,match="outside actual home"):auth.compatible_identity(decision)
+
+def test_real_freshness_path_refuses_missing_verifier(fixture,monkeypatch):
+    auth,path,sha,_,_=fixture
+    auth.prepare(path,sha)
+    monkeypatch.setattr(auth,"freshness",a.Authority.freshness.__get__(auth))
+    monkeypatch.setattr(auth,"compatible_identity",lambda decision:None)
+    monkeypatch.setattr(a,"VERIFIER",auth.root/"absent-verifier")
+    with pytest.raises(FileNotFoundError):auth.complete()
+    assert auth.journal()["phase"]=="pending"
+
+def test_installed_client_gate_refusal(fixture,monkeypatch):
+    auth,_,_,_,_=fixture
+    monkeypatch.setattr(auth,"child",lambda *args,**kwargs:SimpleNamespace(stdout=b'{"client_complete":false}'))
+    with pytest.raises(a.AuthorityError,match="client capability is disabled"):auth.client_gate({})

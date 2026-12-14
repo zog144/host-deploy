@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 from pathlib import Path
 import re
 import stat
@@ -335,10 +336,37 @@ class Authority:
             self.verify_selector(journal, "pending")
             return selector
 
+    def compatible_identity(self, decision):
+        # The pinned Image-build configuration constructs BoxControl and its
+        # Unix transport in-process. Distinct owner/peer is not supported by
+        # this installed path; report HOLD, never choose a replacement ID.
+        owner = decision["owner_selection"]
+        uid, gid = pair(owner["project_owner"])
+        need(owner["controller_peer"] == [uid, gid],
+             "selected distinct owner/peer requires reviewed separate-peer adapter")
+        account = pwd.getpwuid(uid)
+        project = Path(owner["project_path"])
+        home = Path(account.pw_dir).resolve()
+        need(project.is_absolute() and project.resolve() == project
+             and (project == home or project.is_relative_to(home)),
+             "selected nonroot Project outside actual home requires reviewed Project admission")
+        # Host-install verifier separately checks actual NSS/primary group,
+        # selected mode access, supplementary groups, mounts and socket peer.
+
+    def client_gate(self, journal):
+        # Read actual selected installed client under the selected account.
+        # No mutation, test gate override, or source-tree import.
+        program = ("import json; from zog.box_control import shared_builds; "
+                   "print(json.dumps({'client_complete': shared_builds.CLIENT_COMPLETE is True}))")
+        result = self.child(journal, ["-c", program], capture=True)
+        need(parse(result.stdout) == {"client_complete": True},
+             "reviewed installed Box-control client capability is disabled")
+
     def freshness(self, journal, selector, operation):
         # Deliberately fixed integration interface. No caller-provided PASS,
         # command, path override, environment selector or fixture gate.
         decision = journal["decision"]
+        self.compatible_identity(decision)
         need(digest(protected(VERIFIER, 64*1024*1024)) == decision["verifier_sha256"],
              "selected installed freshness verifier unavailable or differs")
         claim = self.root / (decision["approval_id"] + ".decision.json")
@@ -354,6 +382,7 @@ class Authority:
                         boot_id=boot(), operation=operation, fence_reference=decision["fence_reference"],
                         result="verified-current")
         need(parse(result.stdout) == expected, "actual installation/fence verification refused")
+        self.client_gate(journal)
         self.verify_selector(journal, selector["phase"])
 
     def child(self, journal, args, *, capture=False):
@@ -419,21 +448,36 @@ class Authority:
             self.save(journal, "current", identity(receipt))
             return current
 
-    def invalidate(self):
+    def _invalidate_locked(self):
+        journal = self.journal()
+        if journal is None:
+            return
+        journal = self.save(journal, "invalidating", journal["receipt"])
+        if os.path.lexists(self.current):
+            protected(self.current)
+            self.current.unlink()
+        self.sync()
+        # Retire even an intent interrupted before its immutable claim.
+        aid = hexid(journal["decision"]["approval_id"])
+        self.write(self.root / (aid + ".retired.json"), canonical(dict(
+            approval_id=aid, decision_sha256=journal["decision_sha256"])), mode=0o600, immutable=True)
+        self.save(journal, "invalidated", journal["receipt"])
+
+    @contextmanager
+    def mutation_fence(self):
+        """Installer integration port, not authorization to mutate.
+
+        Caller must separately prove writer exclusion and reconcile/retire
+        protected opening grants/jobs before changing installed service bytes.
+        Hold the same lease throughout that independently authorized operation.
+        """
         with self.locked():
-            journal = self.journal()
-            if journal is None:
-                return
-            journal = self.save(journal, "invalidating", journal["receipt"])
-            if os.path.lexists(self.current):
-                protected(self.current)
-                self.current.unlink()
-            self.sync()
-            # Retire even an intent interrupted before its immutable claim.
-            aid = hexid(journal["decision"]["approval_id"])
-            self.write(self.root / (aid + ".retired.json"), canonical(dict(
-                approval_id=aid, decision_sha256=journal["decision_sha256"])), mode=0o600, immutable=True)
-            self.save(journal, "invalidated", journal["receipt"])
+            self._invalidate_locked()
+            yield
+
+    def invalidate(self):
+        with self.mutation_fence():
+            pass
 
     @contextmanager
     def admission(self, operation):
