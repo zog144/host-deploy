@@ -27,19 +27,19 @@ def fixture(monkeypatch):
             ref=put(k+".json",{"role":k});reports[k]=dict(ref,size=Path(ref["path"]).stat().st_size)
         record=put("installation.json",{"record":1})
         summary=put("summary.json",dict(schema=1,kind="zog-compiler-destination-installation-evidence-v1",
-            installation_id="installed",host_id="destination",project_id="project",owner_selection=owner,
+            selection_sha256="4"*64,installation_id="installed",host_id="destination",project_id="project",owner_selection=owner,
             boot_id=a.boot(),purpose="ordinary-compiler-input",result="observed-matches-selected-installation",
             backing=backing,reports=reports,installation_record=record,
             execution_authorized=False,grant_authorized=False,native_compiler_accepted=False))
         desc=dict(identity="installed",evidence_path=summary["path"],evidence_sha256=summary["sha256"])
-        subject=dict(generation="1"*64,source_scope=["source","project"],transfer_id="2"*64,
+        subject=dict(generation="1"*64,provenance_root="root-record",manifest_sha256="5"*64,source_scope=["source","project"],transfer_id="2"*64,
             destination_scope=["destination","project"],destination_owner=owner["project_owner"],
             controller_peer=owner["controller_peer"],installation=desc,purpose="ordinary-compiler-input",
             consumption_policy="development",backing=backing)
         approval=dict(schema=1,kind="portable-generation-adoption-approval-v1",authority="fixture owner",subject=subject)
         decision=dict(schema=1,kind="zog-compiler-adoption-owner-decision-v1",source_scope=subject["source_scope"],
             transfer_id=subject["transfer_id"],destination_scope=subject["destination_scope"],owner_selection=owner,
-            approval_id=a.identity(approval),approval=approval,provenance_config=dict(host_id="destination",project_id="project"),
+            generation=subject["generation"],installation_selection_sha256="4"*64,approval_id=a.identity(approval),approval=approval,provenance_config=dict(host_id="destination",project_id="project"),
             controller_config=dict(project_root=owner["project_path"]),installation=desc,package_dir=str(root/"packages"),
             interpreter=put("interpreter.json",{}),verifier_sha256="3"*64,fence_reference="fixture fence")
         path=put("decision.json",decision)
@@ -118,3 +118,49 @@ def test_superseded_receipt(fixture,monkeypatch):
     monkeypatch.setattr(auth,"receipt",lambda *args:{"approval_id":"9"*64})
     with pytest.raises(a.AuthorityError,match="receipt readback differs"):auth.complete()
     assert auth.journal()["phase"]=="pending"
+
+def test_invalidate_before_claim_and_replay(fixture,monkeypatch):
+    auth,path,sha,decision,_=fixture
+    write=auth.write
+    def cut(p,raw,**kw):
+        if p.name.endswith(".decision.json"):raise OSError("cut")
+        write(p,raw,**kw)
+    with monkeypatch.context() as m:
+        m.setattr(auth,"write",cut)
+        with pytest.raises(OSError,match="cut"):auth.prepare(path,sha)
+    auth.invalidate()
+    assert (auth.root/(decision["approval_id"]+".retired.json")).is_file()
+    with pytest.raises(a.AuthorityError,match="historical"):auth.prepare(path,sha)
+
+def test_pending_copy_mismatch(fixture):
+    auth,path,sha,_,_=fixture
+    auth.prepare(path,sha)
+    auth.current.write_bytes(b"{}")
+    with pytest.raises(a.AuthorityError,match="pending selector differs"):auth.prepare(path,sha)
+
+def test_plan_publication_and_opening_lease(fixture):
+    auth,path,sha,decision,receipt=fixture
+    auth.prepare(path,sha);selector=auth.complete()
+    subject=decision["approval"]["subject"]
+    lineage=dict(schema=1,adopted_generation=decision["generation"],approval_id=decision["approval_id"],
+        adoption_receipt=a.identity(receipt),provenance_root=subject["provenance_root"],
+        manifest_sha256=subject["manifest_sha256"],local_roots=[])
+    seed=dict(nonce="a"*32,lineage=lineage,compiler=decision["generation"],manifest="6"*64,policy="development",packages=["alpha"])
+    pipeline=a.identity(dict(seed,purpose="pipeline"))[:32]
+    attempt="image-"+a.identity(dict(seed,purpose="attempt"))[:32]
+    contract="zog-shared-compilation-v1"
+    opening=dict(operation="open",contract=contract,pipeline_id=pipeline,attempt_id=attempt,
+        root_id=a.identity(dict(pipeline=pipeline,attempt=attempt,contract=contract))[:32],
+        compiler_generation=decision["generation"],compiler_root=str(Path(selector["state_path"])/"image-build/generations"/decision["generation"]/"root"),
+        compiler_manifest_identity=seed["manifest"],integrity_policy="development",package_order=["alpha"])
+    plan=dict(schema=1,nonce=seed["nonce"],compiler_lineage=lineage,opening=opening)
+    p=auth.root/"owner-plan.json";p.write_bytes(a.canonical(plan))
+    expected=a.digest(p.read_bytes())
+    saved=auth.publish_plan(p,expected)
+    assert Path(saved).name==expected+".plan.json"
+    with auth.opening_admission(expected) as actual:
+        assert actual==opening
+        with pytest.raises(a.AuthorityError,match="busy"):a.Authority(auth.root).invalidate()
+    plan["compiler_lineage"]["approval_id"]="8"*64
+    p.write_bytes(a.canonical(plan))
+    with pytest.raises(a.AuthorityError,match="lineage differs"):auth.publish_plan(p,a.digest(p.read_bytes()))

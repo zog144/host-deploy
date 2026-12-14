@@ -203,6 +203,8 @@ class Authority:
              ("pending", "promoting", "current", "invalidating", "invalidated"),
              "invalid authority state")
         hexid(value["decision_sha256"])
+        # A visible rename may have lost its parent-directory barrier.
+        self.sync()
         return value
 
     def save(self, journal, phase, receipt=None):
@@ -212,8 +214,8 @@ class Authority:
 
     def validate(self, decision):
         fields(decision, "schema kind source_scope transfer_id destination_scope owner_selection "
-               "approval_id approval provenance_config controller_config installation "
-               "package_dir interpreter verifier_sha256 fence_reference")
+               "generation approval_id approval provenance_config controller_config installation "
+               "installation_selection_sha256 package_dir interpreter verifier_sha256 fence_reference")
         need(decision["schema"] == 1 and decision["kind"] == "zog-compiler-adoption-owner-decision-v1",
              "owner decision schema differs")
         aid = hexid(decision["approval_id"])
@@ -230,7 +232,7 @@ class Authority:
              and isinstance(approval["authority"], str) and approval["authority"].strip(),
              "independent approval differs")
         subject = approval["subject"]
-        hexid(subject["generation"])
+        need(hexid(subject["generation"]) == hexid(decision["generation"]), "selected generation differs")
         fields(decision["owner_selection"], "project_path project_owner state_path state_backing controller_peer")
         owner = decision["owner_selection"]
         pair(owner["project_owner"]); pair(owner["controller_peer"])
@@ -260,6 +262,7 @@ class Authority:
         need(summary["kind"] == "zog-compiler-destination-installation-evidence-v1"
              and summary["schema"] == 1 and summary["installation_id"] == desc["identity"]
              and [summary["host_id"], summary["project_id"]] == decision["destination_scope"]
+             and summary["selection_sha256"] == hexid(decision["installation_selection_sha256"])
              and summary["owner_selection"] == owner and summary["boot_id"] == boot()
              and summary["purpose"] == "ordinary-compiler-input"
              and summary["result"] == "observed-matches-selected-installation"
@@ -314,7 +317,9 @@ class Authority:
                      "another pending approval owns the authority")
             else:
                 need(journal is None or journal["phase"] == "invalidated", "invalidate prior selection first")
-                need(not os.path.lexists(self.current) and not os.path.lexists(claim),
+                need(not os.path.lexists(self.current) and not os.path.lexists(claim)
+                     and not os.path.lexists(self.root / (aid + ".retired.json"))
+                     and (journal is None or journal["decision"]["approval_id"] != aid),
                      "historical approval cannot be republished")
                 journal = dict(schema=1, phase="pending", decision_sha256=expected_sha,
                                decision=decision, receipt=None)
@@ -324,6 +329,8 @@ class Authority:
             selector = self.selector(decision, "pending")
             for key in ("approval","provenance_config","controller_config"):
                 self.write(Path(selector[key]["path"]), canonical(decision[key]), immutable=True)
+            if os.path.lexists(self.current):
+                need(protected(self.current) == canonical(selector), "existing pending selector differs")
             self.write(self.current, canonical(selector))
             self.verify_selector(journal, "pending")
             return selector
@@ -422,6 +429,10 @@ class Authority:
                 protected(self.current)
                 self.current.unlink()
             self.sync()
+            # Retire even an intent interrupted before its immutable claim.
+            aid = hexid(journal["decision"]["approval_id"])
+            self.write(self.root / (aid + ".retired.json"), canonical(dict(
+                approval_id=aid, decision_sha256=journal["decision_sha256"])), mode=0o600, immutable=True)
             self.save(journal, "invalidated", journal["receipt"])
 
     @contextmanager
@@ -431,10 +442,67 @@ class Authority:
             journal = self.journal()
             need(journal and journal["phase"] == "current", "no current authority")
             selector = self.verify_selector(journal, "current")
-            need(identity(self.receipt(journal, selector)) == journal["receipt"], "current receipt differs")
             self.freshness(journal, selector, operation)
+            need(identity(self.receipt(journal, selector)) == journal["receipt"], "current receipt differs")
             yield journal, selector
             self.verify_selector(journal, "current")
+
+    def check_plan(self, journal, selector, raw):
+        plan = parse(raw)
+        fields(plan, "schema nonce compiler_lineage opening")
+        lineage = plan["compiler_lineage"]
+        subject = journal["decision"]["approval"]["subject"]
+        fields(lineage, "schema adopted_generation approval_id adoption_receipt provenance_root manifest_sha256 local_roots")
+        need(plan["schema"] == lineage["schema"] == 1
+             and re.fullmatch("[0-9a-f]{32}", plan["nonce"])
+             and lineage["adopted_generation"] == selector["selection"]["generation"]
+             and lineage["approval_id"] == selector["selection"]["approval_id"]
+             and lineage["adoption_receipt"] == journal["receipt"]
+             and lineage["provenance_root"] == subject["provenance_root"]
+             and lineage["manifest_sha256"] == subject["manifest_sha256"], "opening adoption lineage differs")
+        opening = plan["opening"]
+        fields(opening, "operation contract pipeline_id attempt_id root_id compiler_generation compiler_root compiler_manifest_identity integrity_policy package_order")
+        compiler = hexid(opening["compiler_generation"])
+        need(opening["operation"] == "open" and opening["contract"] == "zog-shared-compilation-v1"
+             and opening["integrity_policy"] == "development"
+             and opening["compiler_root"] == str(Path(selector["state_path"]) / "image-build/generations" / compiler / "root")
+             and isinstance(opening["package_order"], list) and opening["package_order"]
+             and all(isinstance(k,str) and k for k in opening["package_order"])
+             and len(set(opening["package_order"])) == len(opening["package_order"]),
+             "opening selection differs")
+        seed = dict(nonce=plan["nonce"], lineage=lineage, compiler=compiler,
+                    manifest=hexid(opening["compiler_manifest_identity"]), policy="development",
+                    packages=opening["package_order"])
+        pipeline = identity(dict(seed, purpose="pipeline"))[:32]
+        attempt = "image-" + identity(dict(seed, purpose="attempt"))[:32]
+        need(opening["pipeline_id"] == pipeline and opening["attempt_id"] == attempt
+             and opening["root_id"] == identity(dict(pipeline=pipeline, attempt=attempt,
+                                        contract=opening["contract"]))[:32], "opening identity differs")
+        return plan
+
+    def publish_plan(self, path, expected_sha):
+        """Only retains independently selected producer metadata, never a grant."""
+        with self.admission("opening") as (journal, selector):
+            raw = protected(path)
+            need(digest(raw) == hexid(expected_sha), "independently selected plan bytes differ")
+            self.check_plan(journal, selector, raw)
+            target = self.root / (expected_sha + ".plan.json")
+            self.write(target, raw, immutable=True)
+            return str(target)
+
+    @contextmanager
+    def opening_admission(self, plan_sha256):
+        """Port for a separately reviewed grant publisher, under the same lease.
+
+        Does not validate or publish the privileged grant itself. That owner
+        must independently reobserve compiler selection, backing, and peer.
+        """
+        with self.admission("opening") as (journal, selector):
+            expected = hexid(plan_sha256)
+            raw = protected(self.root / (expected + ".plan.json"))
+            need(digest(raw) == expected, "protected plan differs")
+            plan = self.check_plan(journal, selector, raw)
+            yield plan["opening"]
 
     def run(self, operation, generation_or_pipeline, targets=(), plan=None, plan_sha256=None):
         with self.admission(operation) as (journal, selector):
@@ -451,8 +519,11 @@ class Authority:
                 if operation == "build":
                     need(plan is not None and plan_sha256 is not None, "independently selected plan required")
                     p = Path(plan)
-                    need(p.parent == self.root and digest(protected(p)) == hexid(plan_sha256),
-                         "protected opening plan differs")
+                    need(p == self.root / (hexid(plan_sha256) + ".plan.json"), "noncanonical plan selection")
+                    raw = protected(p)
+                    need(digest(raw) == plan_sha256, "protected opening plan differs")
+                    selected_plan = self.check_plan(journal, selector, raw)
+                    need(selected_plan["opening"]["compiler_generation"] == generation, "planned compiler differs")
                     args += ["--shared-open-plan", str(p)]
                 else:
                     need(plan is None and plan_sha256 is None, "unexpected opening plan")
@@ -467,6 +538,9 @@ def main():
     prepare.add_argument("--expected-decision-sha256", required=True)
     subs.add_parser("complete")
     subs.add_parser("invalidate")
+    publish = subs.add_parser("publish-plan")
+    publish.add_argument("plan", type=Path)
+    publish.add_argument("--expected-plan-sha256", required=True)
     for name in ("plan-shared","build"):
         p = subs.add_parser(name)
         p.add_argument("identity")
@@ -484,6 +558,8 @@ def main():
         print(json.dumps(authority.complete(), indent=2))
     elif args.operation == "invalidate":
         authority.invalidate()
+    elif args.operation == "publish-plan":
+        print(authority.publish_plan(args.plan, args.expected_plan_sha256))
     else:
         authority.run(args.operation, args.identity, getattr(args,"targets",()),
                       getattr(args,"plan",None), getattr(args,"expected_plan_sha256",None))
