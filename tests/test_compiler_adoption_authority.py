@@ -263,3 +263,55 @@ def test_missing_and_wrong_configuration_selector_refused(fixture):
     auth.current.write_bytes(a.canonical(wrong))
     with pytest.raises(a.AuthorityError,match="canonical current selector differs"):
         with auth.admission("resume"):pass
+
+def test_extension_protected_plan_and_invocation(fixture,monkeypatch):
+    auth,path,sha,decision,receipt=fixture
+    auth.prepare(path,sha);selector=auth.complete()
+    journal=auth.journal()
+    subject=decision["approval"]["subject"]
+    lineage=dict(schema=1,adopted_generation=decision["generation"],approval_id=decision["approval_id"],
+        adoption_receipt=a.identity(receipt),provenance_root=subject["provenance_root"],
+        manifest_sha256=subject["manifest_sha256"],local_roots=[])
+    def plan_for(extend):
+        seed=dict(nonce="b"*32,lineage=lineage,compiler=decision["generation"],manifest="6"*64,policy="development",packages=["alpha"])
+        if extend:seed["extend_compiler"]=True
+        pipeline=a.identity(dict(seed,purpose="pipeline"))[:32]
+        attempt="image-"+a.identity(dict(seed,purpose="attempt"))[:32]
+        contract="zog-shared-compilation-v1"
+        opening=dict(operation="open",contract=contract,pipeline_id=pipeline,attempt_id=attempt,
+            root_id=a.identity(dict(pipeline=pipeline,attempt=attempt,contract=contract))[:32],
+            compiler_generation=decision["generation"],compiler_root=str(Path(selector["state_path"])/"image-build/generations"/decision["generation"]/"root"),
+            compiler_manifest_identity=seed["manifest"],integrity_policy="development",package_order=["alpha"])
+        return dict(schema=1,nonce=seed["nonce"],compiler_lineage=lineage,opening=opening,
+                    **({"extend_compiler":True} if extend else {}))
+    ordinary,extended=plan_for(False),plan_for(True)
+    assert set(ordinary)=={"schema","nonce","compiler_lineage","opening"}
+    assert set(extended["opening"])==set(ordinary["opening"])
+    assert all(extended["opening"][k]!=ordinary["opening"][k] for k in ("pipeline_id","attempt_id","root_id"))
+    for bad in (False,0,1,None,"true"):
+        with pytest.raises(a.AuthorityError,match="explicit true"):
+            auth.check_plan(journal,selector,a.canonical(dict(extended,extend_compiler=bad)))
+    stripped={k:v for k,v in extended.items() if k!="extend_compiler"}
+    for forged in (stripped,dict(ordinary,extend_compiler=True)):
+        with pytest.raises(a.AuthorityError,match="opening identity differs"):
+            auth.check_plan(journal,selector,a.canonical(forged))
+    calls=[]
+    def child(j,args,**kw):
+        calls.append(args)
+        return SimpleNamespace(stdout=b"")
+    monkeypatch.setattr(auth,"producer",a.Authority.producer.__get__(auth))
+    monkeypatch.setattr(auth,"child",child)
+    for extend,plan in ((False,ordinary),(True,extended)):
+        p=auth.root/"owner-plan.json";p.write_bytes(a.canonical(plan))
+        digest=a.digest(p.read_bytes());saved=Path(auth.publish_plan(p,digest))
+        with auth.opening_admission(digest) as wire:assert wire==plan["opening"] and "extend_compiler" not in wire
+        auth.run("plan-shared",decision["generation"],["alpha"],extend_compiler=extend)
+        assert ("--extend-compiler" in calls[-1]) is extend
+        with pytest.raises(a.AuthorityError,match="approved compiler extension policy differs"):
+            auth.run("build",decision["generation"],["alpha"],saved,digest,extend_compiler=not extend)
+        auth.run("build",decision["generation"],["alpha"],saved,digest,extend_compiler=extend)
+        assert ("--extend-compiler" in calls[-1]) is extend
+        assert calls[-1].index("build") > calls[-1].index("--compilation-environment")
+        if extend:assert calls[-1].index("--extend-compiler") < calls[-1].index("build")
+        auth.run("resume",plan["opening"]["pipeline_id"],extend_compiler=extend)
+        assert ("--extend-compiler" in calls[-1]) is extend

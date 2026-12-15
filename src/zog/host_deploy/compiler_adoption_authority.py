@@ -485,13 +485,15 @@ class Authority:
                               user=uid, group=gid, extra_groups=[], env=ENV, cwd="/",
                               check=True, capture_output=capture, pass_fds=(self.lease,))
 
-    def producer(self, journal, selector, args, *, capture=False):
+    def producer(self, journal, selector, args, *, capture=False, extend_compiler=False):
+        need(type(extend_compiler) is bool, "explicit compiler extension policy required")
         return self.child(journal, ["-m", "zog.image_build",
                     "--package-dir", selector["package_dir"], "--state-dir", selector["state_path"],
                     "--provenance-config", selector["provenance_config"]["path"],
                     "--controller-config", selector["controller_config"]["path"],
                     "--protected-adoption-selection", str(self.current),
-                    "--integrity-policy", "development", "--compilation-environment", "shared", *args],
+                    "--integrity-policy", "development", "--compilation-environment", "shared",
+                    *(["--extend-compiler"] if extend_compiler else []), *args],
                     capture=capture)
 
     def receipt(self, journal, selector):
@@ -597,7 +599,10 @@ class Authority:
 
     def check_plan(self, journal, selector, raw):
         plan = parse(raw)
-        fields(plan, "schema nonce compiler_lineage opening")
+        fields(plan, "schema nonce compiler_lineage opening" +
+               (" extend_compiler" if isinstance(plan, dict) and "extend_compiler" in plan else ""))
+        need("extend_compiler" not in plan or plan["extend_compiler"] is True,
+             "opening compiler extension policy must be explicit true or omitted")
         lineage = plan["compiler_lineage"]
         subject = journal["decision"]["approval"]["subject"]
         fields(lineage, "schema adopted_generation approval_id adoption_receipt provenance_root manifest_sha256 local_roots")
@@ -621,6 +626,8 @@ class Authority:
         seed = dict(nonce=plan["nonce"], lineage=lineage, compiler=compiler,
                     manifest=hexid(opening["compiler_manifest_identity"]), policy="development",
                     packages=opening["package_order"])
+        if plan.get("extend_compiler") is True:
+            seed["extend_compiler"] = True
         pipeline = identity(dict(seed, purpose="pipeline"))[:32]
         attempt = "image-" + identity(dict(seed, purpose="attempt"))[:32]
         need(opening["pipeline_id"] == pipeline and opening["attempt_id"] == attempt
@@ -652,10 +659,12 @@ class Authority:
             plan = self.check_plan(journal, selector, raw)
             yield plan["opening"]
 
-    def run(self, operation, generation_or_pipeline, targets=(), plan=None, plan_sha256=None):
+    def run(self, operation, generation_or_pipeline, targets=(), plan=None, plan_sha256=None, *,
+            extend_compiler=False):
+        need(type(extend_compiler) is bool, "explicit compiler extension policy required")
         with self.admission(operation) as (journal, selector):
             if operation == "resume":
-                need(re.fullmatch("[0-9a-f]{32}", generation_or_pipeline) and not targets and plan is None,
+                need(re.fullmatch("[0-9a-f]{32}", generation_or_pipeline) and not targets and plan is None and plan_sha256 is None,
                      "invalid resume identity")
                 args = ["resume", generation_or_pipeline]
             else:
@@ -672,10 +681,14 @@ class Authority:
                     need(digest(raw) == plan_sha256, "protected opening plan differs")
                     selected_plan = self.check_plan(journal, selector, raw)
                     need(selected_plan["opening"]["compiler_generation"] == generation, "planned compiler differs")
+                    need(selected_plan.get("extend_compiler", False) is extend_compiler,
+                         "approved compiler extension policy differs")
                     args += ["--shared-open-plan", str(p)]
                 else:
                     need(plan is None and plan_sha256 is None, "unexpected opening plan")
-            return self.producer(journal, selector, args)
+            # PR50 resume compares the explicit invocation policy and exact
+            # retained adopted envelope/derived IDs before any continuation.
+            return self.producer(journal, selector, args, extend_compiler=extend_compiler)
 
 
 def main():
@@ -696,11 +709,13 @@ def main():
         p = subs.add_parser(name)
         p.add_argument("identity")
         p.add_argument("targets", nargs="+")
+        p.add_argument("--extend-compiler", action="store_true")
         if name == "build":
             p.add_argument("--plan", required=True, type=Path)
             p.add_argument("--expected-plan-sha256", required=True)
     p = subs.add_parser("resume")
     p.add_argument("identity")
+    p.add_argument("--extend-compiler", action="store_true")
     args = parser.parse_args()
     authority = Authority()
     if args.operation == "prepare":
@@ -715,7 +730,8 @@ def main():
         print(authority.publish_plan(args.plan, args.expected_plan_sha256))
     else:
         authority.run(args.operation, args.identity, getattr(args,"targets",()),
-                      getattr(args,"plan",None), getattr(args,"expected_plan_sha256",None))
+                      getattr(args,"plan",None), getattr(args,"expected_plan_sha256",None),
+                      extend_compiler=getattr(args,"extend_compiler",False))
 
 
 if __name__ == "__main__":
