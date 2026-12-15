@@ -63,4 +63,4 @@ jobs:
       - name: Exercise actual isolated producer and protected launcher argument path
         run: |
           cd "$RUNNER_TEMP"
-          /var/lib/zog-extension-installed/bin/python -I -B -c 'import sys,pytest;sys.path.insert(0,sys.argv[1]);raise SystemExit(pytest.main(["-q","-s",sys.argv[2]]))' "$GITHUB_WORKSPACE/companions/image-build/tests" "$GITHUB_WORKSPACE/tests/acceptance/test_installed_compiler_extension.py"
+          ZOG_EXTENSION_INSTALLED_TEST=1 /var/lib/zog-extension-installed/bin/python -I -B -c 'import sys,pytest;sys.path.insert(0,sys.argv[1]);raise SystemExit(pytest.main(["-q","-s",sys.argv[2]]))' "$GITHUB_WORKSPACE/companions/image-build/tests" "$GITHUB_WORKSPACE/tests/acceptance/test_installed_compiler_extension.py"

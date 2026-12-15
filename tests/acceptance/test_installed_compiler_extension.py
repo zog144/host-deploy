@@ -16,6 +16,9 @@ import uuid
 
 import pytest
 
+if os.environ.get("ZOG_EXTENSION_INSTALLED_TEST")!="1":
+    pytest.skip("explicit disposable installed command-path fixture",allow_module_level=True)
+
 from zog.image_build import ImageBuild
 from zog.image_build.integrity import DEVELOPMENT
 from zog.image_build.portable_generation import export
@@ -140,8 +143,7 @@ else:
                 actual=launch("build",source.generation,flag,saved,digest)
                 assert actual.returncode!=0
                 assert "plan differs" not in actual.stderr and "requires exact prospective plan" not in actual.stderr
-                assert ("socket" in actual.stderr.lower() or "connection" in actual.stderr.lower()
-                        or "shared compilation capability" in actual.stderr.lower()),actual.stderr
+                assert "shared compilation requires the reviewed controller shared-root contract; no isolated fallback" in actual.stderr,actual.stderr
                 assert not (state/"image-build/pipelines"/plan["opening"]["pipeline_id"]).exists()
                 # Prepare a genuine retained producer record using its existing
                 # fixture controller; no protected controller request is issued.
@@ -150,7 +152,13 @@ else:
                     integrity_policy=DEVELOPMENT,compilation_environment="shared",
                     compiler_adoption=selector["selection"],extend_compiler=extend)
                 selected=fixture_builder._select(target)
-                fixture_builder.runner=BoxControlRunner(execute=FixtureController(root/("shared-"+flag),selected,DEVELOPMENT,"shared"))
+                from zog.image_build.configuration import configured_runner
+                actual_runner=configured_runner(selector["controller_config"]["path"],state)
+                control=FixtureController(root/("shared-"+flag),selected,DEVELOPMENT,"shared")
+                # Retain the exact installed runner policy; the existing
+                # modeled controller is used only to allocate a test record.
+                control.configuration=actual_runner.execute.configuration
+                fixture_builder.runner=BoxControlRunner(execute=control,timeout=actual_runner.timeout)
                 record=fixture_builder.prepare_pipeline("image",selected,targets=["alpha"],shared_open_plan=plan)
                 pid=record["pipeline_id"]
                 original=(state/"image-build/pipelines"/pid/"pipeline.json").read_bytes()
@@ -162,8 +170,7 @@ else:
                 actual_resume=launch("resume",pid,flag)
                 assert actual_resume.returncode!=0 and "pipeline execution policy changed" not in actual_resume.stderr,actual_resume.stderr
                 assert "retained adopted shared opening differs" not in actual_resume.stderr
-                assert ("socket" in actual_resume.stderr.lower() or "connection" in actual_resume.stderr.lower()
-                        or "shared compilation capability" in actual_resume.stderr.lower()),actual_resume.stderr
+                assert "shared compilation requires the reviewed controller shared-root contract; no isolated fallback" in actual_resume.stderr,actual_resume.stderr
                 import shutil
                 # Test-only disposal of our own prepared fixture; no real
                 # grant or controller resource existed. Not a cleanup path.
