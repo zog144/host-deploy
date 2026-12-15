@@ -33,7 +33,7 @@ def fixture(monkeypatch):
         configs=dict(provenance=put("provenance.json",prov),controller=put("controller.json",ctrl))
         selected=put("selected-installation.json",dict(schema=1,kind="zog-compiler-installation-selection-v1",
             host_id="destination",project_id="project",installation_id="installed",owner_selection=owner,
-            runtime=dict(interpreter=interpreter["path"]),configs=configs,epoch="4"*32,
+            runtime=dict(interpreter=interpreter["path"]),configs=configs,fence=put("fence-selection.json",{"fixture":True}),epoch="4"*32,
             current_installation=str(auth.current_installation)))
         auth.select_installation(Path(selected["path"]),selected["sha256"])
         grants=root/"grants";grants.mkdir(mode=0o700)
@@ -53,7 +53,7 @@ def fixture(monkeypatch):
             transfer_id=subject["transfer_id"],destination_scope=subject["destination_scope"],owner_selection=owner,
             generation=subject["generation"],installation_selection=selected,approval_id=a.identity(approval),approval=approval,provenance_config=prov,
             controller_config=ctrl,installation=desc,package_dir=str(root/"packages"),
-            interpreter=interpreter,verifier=dict(interpreter=interpreter,module=put("observer.json",{})),fence_reference="fixture fence")
+            interpreter=interpreter,verifier=dict(interpreter=interpreter,module=put("observer.json",{})),fence_reference=str(root/"fence-selection.json"))
         path=put("decision.json",decision)
         receipt=dict(schema=1,kind="portable-generation-adoption-receipt-v1",approval=approval,
             approval_id=decision["approval_id"],purpose="ordinary-compiler-input",status="accepted-custody-for-compiler-review")
@@ -229,7 +229,7 @@ def test_withdrawn_installation_refused(fixture):
     assert auth.journal()["phase"]=="pending"
 
 def test_actual_installed_verifier_refuses_incomplete_evidence(fixture,monkeypatch):
-    """Real isolated PR76 module invocation, not a successful freshness fixture.
+    """Real isolated PR77 module invocation, not a successful freshness fixture.
 
     No Host/systemd252 or actual approved runtime is present in this test.
     Deliberately incomplete installation inputs must cause the actual
@@ -237,7 +237,7 @@ def test_actual_installed_verifier_refuses_incomplete_evidence(fixture,monkeypat
     """
     interpreter=os.environ.get("ZOG_TEST_OBSERVER_PYTHON")
     if interpreter is None:
-        pytest.skip("independently installed PR76 component observer not supplied")
+        pytest.skip("independently installed PR77 component observer not supplied")
     auth,path,_,decision,_=fixture
     module=subprocess.check_output([interpreter,"-I","-B","-c",
         "import importlib.util; print(importlib.util.find_spec('zog.host_install.compiler_installation_evidence').origin)"],
@@ -263,3 +263,31 @@ def test_missing_and_wrong_configuration_selector_refused(fixture):
     auth.current.write_bytes(a.canonical(wrong))
     with pytest.raises(a.AuthorityError,match="canonical current selector differs"):
         with auth.admission("resume"):pass
+
+def test_exact_enabled_response_contract():
+    # Schema test only: this literal is NOT accepted as installation evidence
+    # and is never supplied to the launcher in place of the real verifier.
+    response=dict(status="current-installation-observation",service="active-manager-observed",
+        shared_mode="enabled",live_shared=dict(mode="enabled-dispatch-observed",grant_authorized=False),
+        client_capability="client-capable",journal_broker="active-manager-observed",
+        peer_pidfd_supported=True,authenticated_controller_peer="transport-only",
+        execution_authorized=False,grant_authorized=False,native_compiler_accepted=False)
+    a.require_enabled_observation(a.canonical(response))
+    for key in response:
+        missing=dict(response);missing.pop(key)
+        with pytest.raises(a.AuthorityError,match="enabled installation"):a.require_enabled_observation(a.canonical(missing))
+    for key,value in [("shared_mode","recovery"),("client_capability","off"),
+                      ("journal_broker","not-running"),("peer_pidfd_supported",1),
+                      ("authenticated_controller_peer","not-observed"),
+                      ("live_shared",{"mode":"enabled-dispatch-observed","grant_authorized":True}),
+                      ("execution_authorized",True),("grant_authorized",True),("native_compiler_accepted",True)]:
+        with pytest.raises(a.AuthorityError,match="enabled installation"):
+            a.require_enabled_observation(a.canonical(dict(response,**{key:value})))
+
+def test_foreign_fence_reference_refused(fixture):
+    auth,path,_,decision,_=fixture
+    decision["fence_reference"]=str(auth.root/"other-fence.json")
+    path.write_bytes(a.canonical(decision))
+    with pytest.raises(a.AuthorityError,match="fence path differs"):
+        auth.prepare(path,a.digest(path.read_bytes()))
+    assert not auth.current.exists()

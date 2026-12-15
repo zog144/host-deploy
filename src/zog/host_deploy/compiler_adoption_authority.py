@@ -126,6 +126,19 @@ def bound(ref, maximum=MAX):
     return raw
 
 
+def require_enabled_observation(raw):
+    """Exact PR77 verify result, not a caller-supplied authorization token."""
+    expected = dict(status="current-installation-observation",
+        service="active-manager-observed", shared_mode="enabled",
+        live_shared=dict(mode="enabled-dispatch-observed",grant_authorized=False),
+        client_capability="client-capable", journal_broker="active-manager-observed",
+        peer_pidfd_supported=True, authenticated_controller_peer="transport-only",
+        execution_authorized=False, grant_authorized=False, native_compiler_accepted=False)
+    # Canonical comparison distinguishes JSON booleans from numeric 0/1.
+    need(canonical(parse(raw)) == canonical(expected),
+         "actual enabled installation/journal/transport verification refused")
+
+
 def pair(value):
     need(isinstance(value, list) and len(value) == 2
          and all(type(n) is int and 0 < n < 2**31 for n in value),
@@ -304,6 +317,10 @@ class Authority:
              and selected["owner_selection"] == owner
              and selected["runtime"]["interpreter"] == decision["interpreter"]["path"],
              "independently selected installation differs")
+        fields(selected["fence"], "path sha256")
+        need(selected["fence"]["path"] == decision["fence_reference"],
+             "independently selected fence path differs")
+        bound(selected["fence"])
         fields(selected["configs"], "provenance controller")
         for role, key in (("provenance","provenance_config"),("controller","controller_config")):
             need(parse(bound(selected["configs"][role])) == decision[key],
@@ -439,12 +456,10 @@ class Authority:
             "--selection", ref["path"], "--expected-selection-sha256", ref["sha256"],
             "verify", "--descriptor", str(descriptor), "--expected-descriptor-sha256", digest(raw)],
             check=True, capture_output=True, env=ENV, cwd="/", timeout=900, pass_fds=(self.lease,))
-        # Exact actual PR76 response: transport-only is actual read-only
-        # SO_PEERCRED ping, never evidence of an execution grant.
-        need(parse(result.stdout) == dict(status="current-installation-observation",
-            service="active-manager-observed", authenticated_controller_peer="transport-only",
-            execution_authorized=False, grant_authorized=False, native_compiler_accepted=False),
-            "actual active installation/transport verification refused")
+        # PR77 adds real enabled-dispatch, client, broker and pidfd evidence.
+        # Neither a recovery-only response nor a wrapper-generated PASS is
+        # sufficient. The root authority lease spans this actual invocation.
+        require_enabled_observation(result.stdout)
     def freshness(self, journal, selector, operation):
         self.compatible_identity(journal["decision"])
         self.verify_installation(journal)

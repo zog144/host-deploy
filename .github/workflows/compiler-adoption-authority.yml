@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/host-install
-          ref: 92aa4f206ee71e537b570a75baa7390916c81191
+          ref: 0cd095d8171e83aa164b59e4a8ae23a8cb803748
           path: observer-source
           persist-credentials: false
       - name: Install exact observer component in disposable protected prefix
