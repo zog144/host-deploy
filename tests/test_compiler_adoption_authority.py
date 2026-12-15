@@ -26,8 +26,19 @@ def fixture(monkeypatch):
         for k in ("accounts","storage","runtime","services","journal","identity","fence"):
             ref=put(k+".json",{"role":k});reports[k]=dict(ref,size=Path(ref["path"]).stat().st_size)
         record=put("installation.json",{"record":1})
+        prov=dict(host_id="destination",project_id="project")
+        ctrl=dict(project_root=owner["project_path"])
+        interpreter=put("interpreter.json",{})
+        configs=dict(provenance=put("provenance.json",prov),controller=put("controller.json",ctrl))
+        selected=put("selected-installation.json",dict(schema=1,kind="zog-compiler-installation-selection-v1",
+            host_id="destination",project_id="project",installation_id="installed",owner_selection=owner,
+            runtime=dict(interpreter=interpreter["path"]),configs=configs,epoch="4"*32,
+            current_installation=str(auth.current_installation)))
+        auth.select_installation(Path(selected["path"]),selected["sha256"])
+        grants=root/"grants";grants.mkdir(mode=0o700)
+        monkeypatch.setattr(a,"GRANTS",grants)
         summary=put("summary.json",dict(schema=1,kind="zog-compiler-destination-installation-evidence-v1",
-            selection_sha256="4"*64,installation_id="installed",host_id="destination",project_id="project",owner_selection=owner,
+            selection_sha256=selected["sha256"],installation_id="installed",host_id="destination",project_id="project",owner_selection=owner,
             boot_id=a.boot(),purpose="ordinary-compiler-input",result="observed-matches-selected-installation",
             backing=backing,reports=reports,installation_record=record,
             execution_authorized=False,grant_authorized=False,native_compiler_accepted=False))
@@ -39,9 +50,9 @@ def fixture(monkeypatch):
         approval=dict(schema=1,kind="portable-generation-adoption-approval-v1",authority="fixture owner",subject=subject)
         decision=dict(schema=1,kind="zog-compiler-adoption-owner-decision-v1",source_scope=subject["source_scope"],
             transfer_id=subject["transfer_id"],destination_scope=subject["destination_scope"],owner_selection=owner,
-            generation=subject["generation"],installation_selection_sha256="4"*64,approval_id=a.identity(approval),approval=approval,provenance_config=dict(host_id="destination",project_id="project"),
-            controller_config=dict(project_root=owner["project_path"]),installation=desc,package_dir=str(root/"packages"),
-            interpreter=put("interpreter.json",{}),verifier_sha256="3"*64,fence_reference="fixture fence")
+            generation=subject["generation"],installation_selection=selected,approval_id=a.identity(approval),approval=approval,provenance_config=prov,
+            controller_config=ctrl,installation=desc,package_dir=str(root/"packages"),
+            interpreter=interpreter,verifier=dict(interpreter=interpreter,module=put("observer.json",{})),fence_reference="fixture fence")
         path=put("decision.json",decision)
         receipt=dict(schema=1,kind="portable-generation-adoption-receipt-v1",approval=approval,
             approval_id=decision["approval_id"],purpose="ordinary-compiler-input",status="accepted-custody-for-compiler-review")
@@ -66,6 +77,7 @@ def test_pending_current_invalidate_and_stale_copy(fixture):
     with pytest.raises(a.AuthorityError,match="no current"):
         with auth.admission("resume"): pass
     auth.current.unlink()
+    auth.select_installation(Path(decision["installation_selection"]["path"]),decision["installation_selection"]["sha256"])
     with pytest.raises(a.AuthorityError,match="historical"):
         auth.prepare(path,sha)
 
@@ -130,6 +142,7 @@ def test_invalidate_before_claim_and_replay(fixture,monkeypatch):
         with pytest.raises(OSError,match="cut"):auth.prepare(path,sha)
     auth.invalidate()
     assert (auth.root/(decision["approval_id"]+".retired.json")).is_file()
+    auth.select_installation(Path(decision["installation_selection"]["path"]),decision["installation_selection"]["sha256"])
     with pytest.raises(a.AuthorityError,match="historical"):auth.prepare(path,sha)
 
 def test_pending_copy_mismatch(fixture):
@@ -181,11 +194,11 @@ def test_distinct_peer_and_outside_home_refused(fixture,monkeypatch):
     with pytest.raises(a.AuthorityError,match="outside actual home"):auth.compatible_identity(decision)
 
 def test_real_freshness_path_refuses_missing_verifier(fixture,monkeypatch):
-    auth,path,sha,_,_=fixture
+    auth,path,sha,decision,_=fixture
     auth.prepare(path,sha)
     monkeypatch.setattr(auth,"freshness",a.Authority.freshness.__get__(auth))
     monkeypatch.setattr(auth,"compatible_identity",lambda decision:None)
-    monkeypatch.setattr(a,"VERIFIER",auth.root/"absent-verifier")
+    Path(decision["verifier"]["module"]["path"]).unlink()
     with pytest.raises(FileNotFoundError):auth.complete()
     assert auth.journal()["phase"]=="pending"
 
@@ -193,3 +206,23 @@ def test_installed_client_gate_refusal(fixture,monkeypatch):
     auth,_,_,_,_=fixture
     monkeypatch.setattr(auth,"child",lambda *args,**kwargs:SimpleNamespace(stdout=b'{"client_complete":false}'))
     with pytest.raises(a.AuthorityError,match="client capability is disabled"):auth.client_gate({})
+
+def test_old_grant_blocks_promotion(fixture):
+    auth,path,sha,decision,_=fixture
+    auth.prepare(path,sha)
+    name=a.digest(decision["owner_selection"]["project_path"].encode())+"-"+"a"*32+".json"
+    grant=a.GRANTS/name
+    grant.write_text("{}")
+    with pytest.raises(a.AuthorityError,match="grant still active"):auth.complete()
+    assert auth.journal()["phase"]=="pending"
+    # The real administrator must reconcile and archive the grant; the
+    # fixture removes only its own dummy record.
+    grant.unlink()
+    assert auth.complete()["phase"]=="current"
+
+def test_withdrawn_installation_refused(fixture):
+    auth,path,sha,_,_=fixture
+    auth.prepare(path,sha)
+    auth.current_installation.unlink()
+    with pytest.raises(FileNotFoundError):auth.complete()
+    assert auth.journal()["phase"]=="pending"

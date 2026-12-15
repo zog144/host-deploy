@@ -18,7 +18,8 @@ import subprocess
 import tempfile
 
 ROOT = Path("/etc/zog/compiler-adoption")
-VERIFIER = Path("/usr/libexec/zog/compiler-installation-verify-current")
+VERIFIER_MODULE = "zog.host_install.compiler_installation_evidence"
+GRANTS = Path("/var/lib/zog/shared-build-approvals")
 KIND = "zog-compiler-adoption-current-v1"
 MAX = 32 * 1024 * 1024
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
@@ -140,6 +141,7 @@ class Authority:
         fd = directory(self.root)
         os.close(fd)
         self.current = self.root / "current.json"
+        self.current_installation = self.root / "current-installation.json"
         self.state = self.root / "authority-state.json"
 
     @contextmanager
@@ -213,10 +215,45 @@ class Authority:
         self.write(self.state, canonical(value), mode=0o600)
         return value
 
+    def installation(self, ref):
+        selection = parse(bound(ref))
+        need(selection["schema"] == 1
+             and selection["kind"] == "zog-compiler-installation-selection-v1"
+             and selection["current_installation"] == str(self.current_installation)
+             and re.fullmatch("[0-9a-f]{32}", selection["epoch"]),
+             "selected installation contract differs")
+        pointer = dict(schema=1, kind="zog-compiler-current-installation-v1",
+                       phase="current", host_id=selection["host_id"],
+                       installation_id=selection["installation_id"], project_id=selection["project_id"],
+                       boot_id=boot(), epoch=selection["epoch"], selection_sha256=ref["sha256"])
+        return selection, pointer
+
+    def select_installation(self, path, expected_sha):
+        """Publish the existing PR76 pointer BEFORE evidence collection.
+
+        This is not installation verification or approval. A separately
+        selected exact observation window and actual writer fence are required.
+        """
+        with self.locked():
+            journal = self.journal()
+            need(journal is None or journal["phase"] == "invalidated",
+                 "withdraw current adoption before installation selection")
+            need(not os.path.lexists(self.current), "adoption selector still present")
+            ref = dict(path=str(path), sha256=hexid(expected_sha))
+            _, pointer = self.installation(ref)
+            raw = canonical(pointer)
+            if os.path.lexists(self.current_installation):
+                need(protected(self.current_installation) == raw,
+                     "withdraw prior installation selection first")
+                self.sync()
+            else:
+                self.write(self.current_installation, raw)
+            return pointer
+
     def validate(self, decision):
         fields(decision, "schema kind source_scope transfer_id destination_scope owner_selection "
                "generation approval_id approval provenance_config controller_config installation "
-               "installation_selection_sha256 package_dir interpreter verifier_sha256 fence_reference")
+               "installation_selection package_dir interpreter verifier fence_reference")
         need(decision["schema"] == 1 and decision["kind"] == "zog-compiler-adoption-owner-decision-v1",
              "owner decision schema differs")
         aid = hexid(decision["approval_id"])
@@ -259,11 +296,23 @@ class Authority:
              and ctrl["project_root"] == owner["project_path"], "selected configuration differs")
         desc = decision["installation"]
         fields(desc, "identity evidence_path evidence_sha256")
+        selected, pointer = self.installation(decision["installation_selection"])
+        need(protected(self.current_installation) == canonical(pointer),
+             "current installation selection withdrawn or changed")
+        need([selected["host_id"], selected["project_id"]] == decision["destination_scope"]
+             and selected["installation_id"] == desc["identity"]
+             and selected["owner_selection"] == owner
+             and selected["runtime"]["interpreter"] == decision["interpreter"]["path"],
+             "independently selected installation differs")
+        fields(selected["configs"], "provenance controller")
+        for role, key in (("provenance","provenance_config"),("controller","controller_config")):
+            need(parse(bound(selected["configs"][role])) == decision[key],
+                 "approved installed configuration bytes differ")
         summary = parse(bound({"path": desc["evidence_path"], "sha256": desc["evidence_sha256"]}, 1024*1024))
         need(summary["kind"] == "zog-compiler-destination-installation-evidence-v1"
              and summary["schema"] == 1 and summary["installation_id"] == desc["identity"]
              and [summary["host_id"], summary["project_id"]] == decision["destination_scope"]
-             and summary["selection_sha256"] == hexid(decision["installation_selection_sha256"])
+             and summary["selection_sha256"] == decision["installation_selection"]["sha256"]
              and summary["owner_selection"] == owner and summary["boot_id"] == boot()
              and summary["purpose"] == "ordinary-compiler-input"
              and summary["result"] == "observed-matches-selected-installation"
@@ -280,18 +329,23 @@ class Authority:
         record = summary["installation_record"]
         bound({k: record[k] for k in ("path","sha256")})
         bound(decision["interpreter"], 256*1024*1024)
-        hexid(decision["verifier_sha256"])
+        fields(decision["verifier"], "interpreter module")
+        bound(decision["verifier"]["interpreter"], 256*1024*1024)
+        bound(decision["verifier"]["module"], 64*1024*1024)
         need(isinstance(decision["fence_reference"], str) and decision["fence_reference"].strip(),
              "independent writer fence required")
         return aid
 
     def selector(self, decision, phase):
         aid = self.validate(decision)
-        refs = {}
-        for key in ("approval","provenance_config","controller_config"):
-            path = self.root / (aid + "." + key + ".json")
-            raw = canonical(decision[key])
-            refs[key] = {"path": str(path), "sha256": digest(raw)}
+        # The independently selected configuration paths were verified by
+        # the collector before adoption. Do not copy them to new paths after
+        # evidence capture; that would break the actual installation binding.
+        selected, _ = self.installation(decision["installation_selection"])
+        refs = {"approval": {"path": str(self.root / (aid + ".approval.json")),
+                             "sha256": digest(canonical(decision["approval"]))},
+                "provenance_config": selected["configs"]["provenance"],
+                "controller_config": selected["configs"]["controller"]}
         return dict(schema=1, kind=KIND, phase=phase, boot_id=boot(),
                     state_path=decision["owner_selection"]["state_path"],
                     package_dir=decision["package_dir"],
@@ -302,7 +356,7 @@ class Authority:
         expected = self.selector(journal["decision"], phase)
         need(protected(self.current) == canonical(expected), "canonical current selector differs")
         for key in ("approval","provenance_config","controller_config"):
-            need(bound(expected[key]) == canonical(journal["decision"][key]), "selected configuration changed")
+            need(parse(bound(expected[key])) == journal["decision"][key], "selected configuration changed")
         return expected
 
     def prepare(self, path, expected_sha):
@@ -328,8 +382,7 @@ class Authority:
                 self.save(journal, "pending")
             self.write(claim, raw, mode=0o600, immutable=True)
             selector = self.selector(decision, "pending")
-            for key in ("approval","provenance_config","controller_config"):
-                self.write(Path(selector[key]["path"]), canonical(decision[key]), immutable=True)
+            self.write(Path(selector["approval"]["path"]), canonical(decision["approval"]), immutable=True)
             if os.path.lexists(self.current):
                 need(protected(self.current) == canonical(selector), "existing pending selector differs")
             self.write(self.current, canonical(selector))
@@ -363,27 +416,64 @@ class Authority:
              "reviewed installed Box-control client capability is disabled")
 
     def freshness(self, journal, selector, operation):
-        # Deliberately fixed integration interface. No caller-provided PASS,
-        # command, path override, environment selector or fixture gate.
+        """Invoke Host-install's real verifier, not a new executable or PASS."""
         decision = journal["decision"]
         self.compatible_identity(decision)
-        need(digest(protected(VERIFIER, 64*1024*1024)) == decision["verifier_sha256"],
-             "selected installed freshness verifier unavailable or differs")
         claim = self.root / (decision["approval_id"] + ".decision.json")
         need(digest(protected(claim)) == journal["decision_sha256"], "owner decision changed")
-        result = subprocess.run([str(VERIFIER), "--decision", str(claim),
-                                 "--expected-decision-sha256", journal["decision_sha256"],
-                                 "--selector", str(self.current), "--operation", operation],
-                                check=True, capture_output=True, env=ENV, cwd="/", timeout=120,
-                                pass_fds=(self.lease,))
-        expected = dict(schema=1, kind="zog-compiler-installation-current-v1",
-                        decision_sha256=journal["decision_sha256"], selector_sha256=identity(selector),
-                        approval_id=decision["approval_id"], installation_id=decision["installation"]["identity"],
-                        boot_id=boot(), operation=operation, fence_reference=decision["fence_reference"],
-                        result="verified-current")
-        need(parse(result.stdout) == expected, "actual installation/fence verification refused")
+        verifier = decision["verifier"]
+        bound(verifier["interpreter"], 256*1024*1024)
+        bound(verifier["module"], 64*1024*1024)
+        # The independently reviewed observer environment must already be
+        # installed and protected. Never execute the candidate to attest itself.
+        executable = [verifier["interpreter"]["path"], "-I", "-B"]
+        spec = subprocess.run([*executable, "-c",
+            "import importlib.util; print(importlib.util.find_spec('zog.host_install.compiler_installation_evidence').origin)"],
+            check=True, capture_output=True, env=ENV, cwd="/", timeout=30, pass_fds=(self.lease,))
+        need(spec.stdout.decode().strip() == verifier["module"]["path"],
+             "installed observer module origin differs")
+        descriptor = self.root / (decision["approval_id"] + ".descriptor.json")
+        raw = canonical(decision["installation"])
+        self.write(descriptor, raw, immutable=True)
+        ref = decision["installation_selection"]
+        result = subprocess.run([*executable, "-m", VERIFIER_MODULE,
+            "--selection", ref["path"], "--expected-selection-sha256", ref["sha256"],
+            "verify", "--descriptor", str(descriptor), "--expected-descriptor-sha256", digest(raw)],
+            check=True, capture_output=True, env=ENV, cwd="/", timeout=900, pass_fds=(self.lease,))
+        # Exact actual PR76 response: transport-only is actual read-only
+        # SO_PEERCRED ping, never evidence of an execution grant.
+        need(parse(result.stdout) == dict(status="current-installation-observation",
+            service="active-manager-observed", authenticated_controller_peer="transport-only",
+            execution_authorized=False, grant_authorized=False, native_compiler_accepted=False),
+            "actual active installation/transport verification refused")
         self.client_gate(journal)
         self.verify_selector(journal, selector["phase"])
+
+    @contextmanager
+    def no_old_grants(self, decision):
+        """Fence promotion against active grant paths, including unused grants.
+
+        Root-control owner first reconciles retained work and archives old
+        grants under its existing protected administrator procedure. We do
+        not delete, revoke or derive grants from the adoption receipt.
+        """
+        fd = directory(GRANTS)
+        try:
+            st = os.fstat(fd)
+            need(st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o700,
+                 "unprotected controller approval directory")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise AuthorityError("controller approval directory busy") from exc
+            prefix = digest(decision["owner_selection"]["project_path"].encode()) + "-"
+            need(not any(name.startswith(prefix) for name in os.listdir(fd)),
+                 "obsolete or unused controller grant still active")
+            need((st.st_dev,st.st_ino) == (GRANTS.stat().st_dev,GRANTS.stat().st_ino),
+                 "controller approval directory replaced")
+            yield
+        finally:
+            os.close(fd)
 
     def child(self, journal, args, *, capture=False):
         decision = journal["decision"]
@@ -441,21 +531,29 @@ class Authority:
                  (journal["receipt"] is None or journal["receipt"] == identity(receipt)),
                  "adoption receipt readback differs")
             self.freshness(journal, pending, "promote")
-            journal = self.save(journal, "promoting", identity(receipt))
-            current = dict(pending, phase="current")
-            self.write(self.current, canonical(current))
-            self.verify_selector(journal, "current")
-            self.save(journal, "current", identity(receipt))
-            return current
+            with self.no_old_grants(decision):
+                journal = self.save(journal, "promoting", identity(receipt))
+                current = dict(pending, phase="current")
+                self.write(self.current, canonical(current))
+                self.verify_selector(journal, "current")
+                self.save(journal, "current", identity(receipt))
+                return current
 
     def _invalidate_locked(self):
         journal = self.journal()
         if journal is None:
+            if os.path.lexists(self.current_installation):
+                protected(self.current_installation)
+                self.current_installation.unlink()
+                self.sync()
             return
         journal = self.save(journal, "invalidating", journal["receipt"])
         if os.path.lexists(self.current):
             protected(self.current)
             self.current.unlink()
+        if os.path.lexists(self.current_installation):
+            protected(self.current_installation)
+            self.current_installation.unlink()
         self.sync()
         # Retire even an intent interrupted before its immutable claim.
         aid = hexid(journal["decision"]["approval_id"])
@@ -580,6 +678,9 @@ def main():
     prepare = subs.add_parser("prepare")
     prepare.add_argument("decision", type=Path)
     prepare.add_argument("--expected-decision-sha256", required=True)
+    select = subs.add_parser("select-installation")
+    select.add_argument("selection", type=Path)
+    select.add_argument("--expected-selection-sha256", required=True)
     subs.add_parser("complete")
     subs.add_parser("invalidate")
     publish = subs.add_parser("publish-plan")
@@ -598,6 +699,8 @@ def main():
     authority = Authority()
     if args.operation == "prepare":
         print(json.dumps(authority.prepare(args.decision, args.expected_decision_sha256), indent=2))
+    elif args.operation == "select-installation":
+        print(json.dumps(authority.select_installation(args.selection, args.expected_selection_sha256), indent=2))
     elif args.operation == "complete":
         print(json.dumps(authority.complete(), indent=2))
     elif args.operation == "invalidate":
