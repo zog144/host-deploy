@@ -1,6 +1,7 @@
 """Root-custody unit fixtures, not native admission evidence."""
 import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -226,3 +227,39 @@ def test_withdrawn_installation_refused(fixture):
     auth.current_installation.unlink()
     with pytest.raises(FileNotFoundError):auth.complete()
     assert auth.journal()["phase"]=="pending"
+
+def test_actual_installed_verifier_refuses_incomplete_evidence(fixture,monkeypatch):
+    """Real isolated PR76 module invocation, not a successful freshness fixture.
+
+    No Host/systemd252 or actual approved runtime is present in this test.
+    Deliberately incomplete installation inputs must cause the actual
+    verifier to return HOLD; no synthetic success response is accepted.
+    """
+    interpreter=os.environ.get("ZOG_TEST_OBSERVER_PYTHON")
+    if interpreter is None:
+        pytest.skip("independently installed PR76 component observer not supplied")
+    auth,path,_,decision,_=fixture
+    module=subprocess.check_output([interpreter,"-I","-B","-c",
+        "import importlib.util; print(importlib.util.find_spec('zog.host_install.compiler_installation_evidence').origin)"],
+        text=True).strip()
+    decision["verifier"]={k:dict(path=p,sha256=a.digest(a.protected(p,256*1024*1024)))
+                          for k,p in (("interpreter",interpreter),("module",module))}
+    path.write_bytes(a.canonical(decision))
+    selector=auth.prepare(path,a.digest(path.read_bytes()))
+    with auth.locked():
+        with pytest.raises(subprocess.CalledProcessError) as err:
+            auth.verify_installation(auth.journal())
+    assert err.value.returncode==2 and b"HOLD:" in err.value.stderr
+    assert auth.journal()["phase"]=="pending" and a.parse(auth.current.read_bytes())==selector
+
+def test_missing_and_wrong_configuration_selector_refused(fixture):
+    auth,path,sha,_,_=fixture
+    auth.prepare(path,sha);current=auth.complete()
+    auth.current.unlink()
+    with pytest.raises(FileNotFoundError):
+        with auth.admission("build"):pass
+    wrong=dict(current,provenance_config=dict(current["provenance_config"],
+                                               path=str(auth.root/"historical.json")))
+    auth.current.write_bytes(a.canonical(wrong))
+    with pytest.raises(a.AuthorityError,match="canonical current selector differs"):
+        with auth.admission("resume"):pass

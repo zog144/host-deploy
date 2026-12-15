@@ -415,10 +415,9 @@ class Authority:
         need(parse(result.stdout) == {"client_complete": True},
              "reviewed installed Box-control client capability is disabled")
 
-    def freshness(self, journal, selector, operation):
+    def verify_installation(self, journal):
         """Invoke Host-install's real verifier, not a new executable or PASS."""
         decision = journal["decision"]
-        self.compatible_identity(decision)
         claim = self.root / (decision["approval_id"] + ".decision.json")
         need(digest(protected(claim)) == journal["decision_sha256"], "owner decision changed")
         verifier = decision["verifier"]
@@ -446,6 +445,9 @@ class Authority:
             service="active-manager-observed", authenticated_controller_peer="transport-only",
             execution_authorized=False, grant_authorized=False, native_compiler_accepted=False),
             "actual active installation/transport verification refused")
+    def freshness(self, journal, selector, operation):
+        self.compatible_identity(journal["decision"])
+        self.verify_installation(journal)
         self.client_gate(journal)
         self.verify_selector(journal, selector["phase"])
 
@@ -521,6 +523,10 @@ class Authority:
             pending = self.verify_selector(journal, "pending")
             self.freshness(journal, pending, "adopt")
             decision = journal["decision"]
+            # Old work must be settled by the independent controller owner
+            # before reapproval, not merely before the final selector write.
+            with self.no_old_grants(decision):
+                pass
             operation = ("generation-reapprove" if decision["approval"]["kind"] ==
                          "portable-generation-adoption-reapproval-v1" else "generation-adopt")
             output = self.producer(journal, pending, [operation, pending["selection"]["generation"],
