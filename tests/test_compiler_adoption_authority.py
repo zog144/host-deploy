@@ -315,3 +315,87 @@ def test_extension_protected_plan_and_invocation(fixture,monkeypatch):
         if extend:assert calls[-1].index("--extend-compiler") < calls[-1].index("build")
         auth.run("resume",plan["opening"]["pipeline_id"],extend_compiler=extend)
         assert ("--extend-compiler" in calls[-1]) is extend
+
+
+def test_pr56_filesystem_baseline_actual_producer_and_protected_opening(fixture, monkeypatch):
+    """Use PR56's pinned producer functions, not a hand-authored schema-2 plan.
+
+    The producer is checked out at its exact accepted source revision by the
+    authority workflow. This is root-custody source integration, not a native grant.
+    """
+    from zog.image_build.compiler_baseline import descriptor, descriptor_ref
+    from zog.image_build.portable_adoption import _base_lineage, _same_custody
+    from zog.image_build.shared_compilation import adopted_open_plan
+
+    auth, path, _, decision, _ = fixture
+    subject = decision["approval"]["subject"]
+    source_manifest = dict(generation=decision["generation"], inputs={"kind": "toolchain"},
+                           packages={"historical-compiler": {"descriptive": True}})
+    baseline = descriptor(dict(generation=decision["generation"],
+                               manifest_sha256=subject["manifest_sha256"],
+                               transfer_id=subject["transfer_id"]),
+                          source_manifest, subject["source_scope"])
+    subject.pop("provenance_root")
+    subject.update(mode="filesystem-only",
+                   baseline_id=descriptor_ref(baseline)["digest"][7:],
+                   baseline=baseline)
+    decision["approval_id"] = a.identity(decision["approval"])
+    path.write_bytes(a.canonical(decision))
+    receipt = dict(schema=1, kind="portable-generation-adoption-receipt-v1",
+                   approval=decision["approval"], approval_id=decision["approval_id"],
+                   purpose="ordinary-compiler-input",
+                   status="accepted-custody-for-compiler-review")
+    monkeypatch.setattr(auth, "receipt", lambda *args: receipt)
+    monkeypatch.setattr(auth, "producer", lambda *args, **kwargs:
+                        SimpleNamespace(stdout=a.canonical(receipt)))
+    auth.prepare(path, a.digest(path.read_bytes()))
+    selector = auth.complete()
+    assert selector["phase"] == "current"
+    assert auth.journal()["receipt"] == a.identity(receipt)
+
+    lineage = dict(_base_lineage(receipt, subject), local_roots=[])
+    assert lineage["schema"] == 2 and lineage["baseline_id"] == subject["baseline_id"]
+    selection = SimpleNamespace(generation=decision["generation"],
+        root=Path(selector["state_path"])/"image-build/generations"/decision["generation"]/"root",
+        manifest=source_manifest)
+    plan = adopted_open_plan(selection, "development", ["libpng-final"], lineage,
+                             "a"*32, extend_compiler=True)
+    assert plan["schema"] == 1 and plan["compiler_lineage"]["schema"] == 2
+    assert auth.check_plan(auth.journal(), selector, a.canonical(plan)) == plan
+
+    proposal = auth.root/"pr56-producer-plan.json"
+    proposal.write_bytes(a.canonical(plan))
+    plan_sha = a.digest(proposal.read_bytes())
+    protected_path = Path(auth.publish_plan(proposal, plan_sha))
+    with auth.opening_admission(plan_sha) as opening:
+        assert opening == plan["opening"]
+        assert set(opening) == {"operation", "contract", "pipeline_id", "attempt_id",
+            "root_id", "compiler_generation", "compiler_root",
+            "compiler_manifest_identity", "integrity_policy", "package_order"}
+    assert protected_path.name == plan_sha+".plan.json"
+
+    for key, value in (("baseline_id", "0"*64), ("adoption_receipt", "0"*64),
+                       ("manifest_sha256", "0"*64), ("approval_id", "0"*64)):
+        bad = json.loads(json.dumps(plan))
+        bad["compiler_lineage"][key] = value
+        with pytest.raises(a.AuthorityError):
+            auth.check_plan(auth.journal(), selector, a.canonical(bad))
+    no_extend = dict(plan)
+    del no_extend["extend_compiler"]
+    with pytest.raises(a.AuthorityError, match="extension"):
+        auth.check_plan(auth.journal(), selector, a.canonical(no_extend))
+    legacy = json.loads(json.dumps(plan))
+    legacy["compiler_lineage"].pop("baseline_id")
+    legacy["compiler_lineage"].update(schema=1, provenance_root="pretend-record")
+    with pytest.raises(a.AuthorityError):
+        auth.check_plan(auth.journal(), selector, a.canonical(legacy))
+
+    # Actual PR56 custody comparator permits fresh installation and boot,
+    # but never a new imported baseline identity under the old approval.
+    refreshed = json.loads(json.dumps(subject))
+    refreshed["installation"]["identity"] = "replacement-installed"
+    _same_custody(subject, refreshed)
+    substituted = json.loads(json.dumps(refreshed))
+    substituted["baseline_id"] = "0"*64
+    with pytest.raises(Exception, match="custody"):
+        _same_custody(subject, substituted)

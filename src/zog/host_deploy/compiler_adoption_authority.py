@@ -605,14 +605,49 @@ class Authority:
              "opening compiler extension policy must be explicit true or omitted")
         lineage = plan["compiler_lineage"]
         subject = journal["decision"]["approval"]["subject"]
-        fields(lineage, "schema adopted_generation approval_id adoption_receipt provenance_root manifest_sha256 local_roots")
-        need(plan["schema"] == lineage["schema"] == 1
+        need(isinstance(lineage, dict), "opening adoption lineage differs")
+        baseline_mode = subject.get("mode") == "filesystem-only"
+        if baseline_mode:
+            # Image-build PR56: imported content is an approved Build Record
+            # material, never an invented historical canonical record root.
+            fields(lineage, "schema adopted_generation approval_id adoption_receipt baseline_id manifest_sha256 local_roots")
+            baseline = subject.get("baseline")
+            need(isinstance(baseline, dict), "opening baseline subject differs")
+            fields(baseline, "schema kind source_generation source_scope manifest_sha256 "
+                   "root_transfer_id historical_production manifest_identity inherited_packages")
+            members = baseline["inherited_packages"]
+            need(lineage["schema"] == 2 and subject.get("baseline_id") == hexid(lineage["baseline_id"])
+                 and identity(baseline) == lineage["baseline_id"]
+                 and baseline["schema"] == 1
+                 and baseline["kind"] == "owner-trusted-compiler-baseline"
+                 and baseline["historical_production"] == "unverified"
+                 and baseline["source_generation"] == subject["generation"]
+                 and baseline["source_scope"] == subject["source_scope"]
+                 and baseline["manifest_sha256"] == subject["manifest_sha256"]
+                 and baseline["root_transfer_id"] == subject["transfer_id"]
+                 and isinstance(members, list) and bool(members)
+                 and all(isinstance(name, str) and name for name in members)
+                 and len(set(members)) == len(members)
+                 and isinstance(lineage["local_roots"], list)
+                 and all(isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key)
+                         for key in lineage["local_roots"])
+                 and len(set(lineage["local_roots"])) == len(lineage["local_roots"])
+                 and plan.get("extend_compiler") is True,
+                 "opening baseline subject or extension differs")
+            hexid(baseline["manifest_identity"])
+        else:
+            # Preserve the exact PR72 schema-1 historical and strict contract.
+            fields(lineage, "schema adopted_generation approval_id adoption_receipt provenance_root manifest_sha256 local_roots")
+            need(lineage["schema"] == 1
+                 and lineage["provenance_root"] == subject["provenance_root"],
+                 "opening adoption lineage differs")
+        need(plan["schema"] == 1
              and re.fullmatch("[0-9a-f]{32}", plan["nonce"])
              and lineage["adopted_generation"] == selector["selection"]["generation"]
              and lineage["approval_id"] == selector["selection"]["approval_id"]
              and lineage["adoption_receipt"] == journal["receipt"]
-             and lineage["provenance_root"] == subject["provenance_root"]
-             and lineage["manifest_sha256"] == subject["manifest_sha256"], "opening adoption lineage differs")
+             and lineage["manifest_sha256"] == subject["manifest_sha256"],
+             "opening adoption lineage differs")
         opening = plan["opening"]
         fields(opening, "operation contract pipeline_id attempt_id root_id compiler_generation compiler_root compiler_manifest_identity integrity_policy package_order")
         compiler = hexid(opening["compiler_generation"])
