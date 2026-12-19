@@ -628,6 +628,10 @@ class Authority:
                  and isinstance(members, list) and bool(members)
                  and all(isinstance(name, str) and name for name in members)
                  and len(set(members)) == len(members)
+                 and isinstance(lineage["local_roots"], list)
+                 and all(isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key)
+                         for key in lineage["local_roots"])
+                 and len(set(lineage["local_roots"])) == len(lineage["local_roots"])
                  and plan.get("extend_compiler") is True,
                  "opening baseline subject or extension differs")
             hexid(baseline["manifest_identity"])
@@ -642,11 +646,7 @@ class Authority:
              and lineage["adopted_generation"] == selector["selection"]["generation"]
              and lineage["approval_id"] == selector["selection"]["approval_id"]
              and lineage["adoption_receipt"] == journal["receipt"]
-             and lineage["manifest_sha256"] == subject["manifest_sha256"]
-             and isinstance(lineage["local_roots"], list)
-             and all(isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key)
-                     for key in lineage["local_roots"])
-             and len(set(lineage["local_roots"])) == len(lineage["local_roots"]),
+             and lineage["manifest_sha256"] == subject["manifest_sha256"],
              "opening adoption lineage differs")
         opening = plan["opening"]
         fields(opening, "operation contract pipeline_id attempt_id root_id compiler_generation compiler_root compiler_manifest_identity integrity_policy package_order")
