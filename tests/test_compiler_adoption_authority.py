@@ -323,7 +323,7 @@ def test_pr56_filesystem_baseline_actual_producer_and_protected_opening(fixture,
     The producer is checked out at its exact accepted source revision by the
     authority workflow. This is root-custody source integration, not a native grant.
     """
-    from zog.image_build.compiler_baseline import descriptor_ref
+    from zog.image_build.compiler_baseline import descriptor, descriptor_ref
     from zog.image_build.portable_adoption import _base_lineage, _same_custody
     from zog.image_build.shared_compilation import adopted_open_plan
 
@@ -331,14 +331,10 @@ def test_pr56_filesystem_baseline_actual_producer_and_protected_opening(fixture,
     subject = decision["approval"]["subject"]
     source_manifest = dict(generation=decision["generation"], inputs={"kind": "toolchain"},
                            packages={"historical-compiler": {"descriptive": True}})
-    baseline = dict(schema=1, kind="owner-trusted-compiler-baseline",
-                    source_generation=decision["generation"],
-                    source_scope=subject["source_scope"],
-                    manifest_sha256=subject["manifest_sha256"],
-                    root_transfer_id=subject["transfer_id"],
-                    historical_production="unverified",
-                    manifest_identity=a.identity(source_manifest),
-                    inherited_packages=["historical-compiler"])
+    baseline = descriptor(dict(generation=decision["generation"],
+                               manifest_sha256=subject["manifest_sha256"],
+                               transfer_id=subject["transfer_id"]),
+                          source_manifest, subject["source_scope"])
     subject.pop("provenance_root")
     subject.update(mode="filesystem-only",
                    baseline_id=descriptor_ref(baseline)["digest"][7:],
