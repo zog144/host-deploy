@@ -350,6 +350,8 @@ def test_pr56_filesystem_baseline_actual_producer_and_protected_opening(fixture,
                    purpose="ordinary-compiler-input",
                    status="accepted-custody-for-compiler-review")
     monkeypatch.setattr(auth, "receipt", lambda *args: receipt)
+    monkeypatch.setattr(auth, "producer", lambda *args, **kwargs:
+                        SimpleNamespace(stdout=a.canonical(receipt)))
     auth.prepare(path, a.digest(path.read_bytes()))
     selector = auth.complete()
     assert selector["phase"] == "current"
