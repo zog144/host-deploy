@@ -29,6 +29,29 @@ class AuthorityError(RuntimeError):
     pass
 
 
+def run_installation_verifier(stage, argv, *, timeout, lease):
+    """Report bounded, fixed diagnostics; never echo child argv or raw output."""
+    try:
+        result = subprocess.run(argv, check=True, capture_output=True,
+                                env=ENV, cwd="/", timeout=timeout, pass_fds=(lease,))
+    except subprocess.TimeoutExpired:
+        raise AuthorityError(f"installation verification [{stage}]: verifier timed out") from None
+    except OSError:
+        raise AuthorityError(f"installation verification [{stage}]: verifier could not execute") from None
+    except subprocess.CalledProcessError as exc:
+        reasons = {
+            b"HOLD: installation evidence missing, incompatible, changed or unverified": "underlying verifier withheld specific reason",
+            b"HOLD: external observation fence missing or expired": "external observation fence missing or expired",
+            b"HOLD: selected service activation changed": "selected service activation changed",
+            b"HOLD: native enabled manager/journal/transport evidence required": "native enabled manager/journal/transport evidence required",
+            b"HOLD: selected Project owner differs": "selected Project owner differs",
+        }
+        reason = reasons.get(exc.stderr.strip() if isinstance(exc.stderr, bytes) and len(exc.stderr) <= 512 else b"",
+                             "underlying verifier refused or failed (details withheld)")
+        raise AuthorityError(f"installation verification [{stage}]: {reason}; child exit {exc.returncode}") from None
+    return result
+
+
 def need(condition, message):
     if not condition:
         raise AuthorityError(message)
@@ -426,19 +449,19 @@ class Authority:
         # The independently reviewed observer environment must already be
         # installed and protected. Never execute the candidate to attest itself.
         executable = [verifier["interpreter"]["path"], "-I", "-B"]
-        spec = subprocess.run([*executable, "-c",
+        spec = run_installation_verifier("module-origin", [*executable, "-c",
             "import importlib.util; print(importlib.util.find_spec('zog.host_install.compiler_installation_evidence').origin)"],
-            check=True, capture_output=True, env=ENV, cwd="/", timeout=30, pass_fds=(self.lease,))
+            timeout=30, lease=self.lease)
         need(spec.stdout.decode().strip() == verifier["module"]["path"],
              "installed observer module origin differs")
         descriptor = self.root / (decision["approval_id"] + ".descriptor.json")
         raw = canonical(decision["installation"])
         self.write(descriptor, raw, immutable=True)
         ref = decision["installation_selection"]
-        result = subprocess.run([*executable, "-m", VERIFIER_MODULE,
+        result = run_installation_verifier("installation-evidence", [*executable, "-m", VERIFIER_MODULE,
             "--selection", ref["path"], "--expected-selection-sha256", ref["sha256"],
             "verify", "--descriptor", str(descriptor), "--expected-descriptor-sha256", digest(raw)],
-            check=True, capture_output=True, env=ENV, cwd="/", timeout=900, pass_fds=(self.lease,))
+            timeout=900, lease=self.lease)
         # Exact actual PR76 response: transport-only is actual read-only
         # SO_PEERCRED ping, never evidence of an execution grant.
         need(parse(result.stdout) == dict(status="current-installation-observation",
