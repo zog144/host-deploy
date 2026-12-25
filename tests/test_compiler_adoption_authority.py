@@ -318,7 +318,7 @@ def test_extension_protected_plan_and_invocation(fixture,monkeypatch):
 
 
 def test_pr56_filesystem_baseline_actual_producer_and_protected_opening(fixture, monkeypatch):
-    """Use PR56's pinned producer functions, not a hand-authored schema-2 plan.
+    """Use accepted PR58 producer functions, not a hand-authored schema-2 plan.
 
     The producer is checked out at its exact accepted source revision by the
     authority workflow. This is root-custody source integration, not a native grant.
@@ -389,6 +389,81 @@ def test_pr56_filesystem_baseline_actual_producer_and_protected_opening(fixture,
     legacy["compiler_lineage"].update(schema=1, provenance_root="pretend-record")
     with pytest.raises(a.AuthorityError):
         auth.check_plan(auth.journal(), selector, a.canonical(legacy))
+
+    # Build Record's actual canonical development-generation IDs are carried
+    # unchanged in the preceding manifest, not bare digest payloads. This is a
+    # source plan-boundary fixture (record shapes, not a simulated graph proof).
+    from zog.build_record.model import make_record, record_id
+    from zog.build_record.store import Store
+    store = Store(auth.root / "fixture-records")
+    roots = []
+    for number in range(1, 4):
+        generation = a.identity(dict(fixture_descendant=number))
+        record = make_record("development-generation", dict(
+            generation_id=generation, assembly_result="sha256:" + "8"*64,
+            packages=[dict(output="sha256:"+"7"*64, result="sha256:"+"6"*64)],
+            integrity_policy="development",
+            inventory=dict(name="development-rootfs-inventory.json",
+                           digest="sha256:"+"9"*64, size=number)),
+            gaps=["fixture development inventory"])
+        previous = dict(lineage, local_roots=list(roots))
+        descendant = SimpleNamespace(generation=generation,
+            root=Path(selector["state_path"])/"image-build/generations"/generation/"root",
+            manifest=dict(generation=generation, inputs=dict(compiler_lineage=previous),
+                          build_record=dict(record=store.put(record))))
+        key = descendant.manifest["build_record"]["record"]
+        assert key == record_id(record) and store.get(key) == record
+        roots = descendant.manifest["inputs"]["compiler_lineage"]["local_roots"] + [key]
+        current = dict(lineage, local_roots=roots)
+        plan = adopted_open_plan(descendant, "development", ["next-final"], current,
+                                 f"{number:032x}", extend_compiler=True)
+        assert plan["compiler_lineage"]["local_roots"] == roots
+        assert auth.check_plan(auth.journal(), selector, a.canonical(plan)) == plan
+        proposal = auth.root / f"descendant-{number}-producer-plan.json"
+        proposal.write_bytes(a.canonical(plan))
+        plan_sha = a.digest(proposal.read_bytes())
+        assert Path(auth.publish_plan(proposal, plan_sha)).read_bytes() == a.canonical(plan)
+        with auth.opening_admission(plan_sha) as opening:
+            assert opening == plan["opening"]
+        # Reproduce the exact build admission consumer with a captured producer
+        # call; the independently protected plan bytes must remain unchanged.
+        auth.run("build", generation, ["next-final"],
+                 auth.root/(plan_sha+".plan.json"), plan_sha, extend_compiler=True)
+
+    # Regenerate the actual producer envelope for malformed values. This
+    # prevents a false-positive refusal caused only by stale derived IDs.
+    for invalid in ([roots[0][7:]], ["SHA256:"+roots[0][7:]],
+                    ["sha256:"+"A"*64], ["sha256:"+"a"*63], ["sha256:"+"a"*65],
+                    [roots[0]+"\n"], ["sha512:"+"a"*64], ["sha256:sha256:"+"a"*64],
+                    [None], [17], [{}], roots+[roots[0]], roots[0], None):
+        bad = adopted_open_plan(descendant, "development", ["next-final"],
+                dict(lineage, local_roots=invalid), "b"*32, extend_compiler=True)
+        proposal = auth.root / "invalid-descendant-plan.json"
+        proposal.write_bytes(a.canonical(bad))
+        bad_sha = a.digest(proposal.read_bytes())
+        with pytest.raises(a.AuthorityError, match="baseline subject or extension differs"):
+            auth.publish_plan(proposal, bad_sha)
+        assert not (auth.root/(bad_sha+".plan.json")).exists()
+
+    # Even correctly re-derived opening identities do not authorize an
+    # unrelated approved lineage or an omitted extension flag.
+    for field in ("baseline_id", "adopted_generation", "approval_id",
+                  "adoption_receipt", "manifest_sha256"):
+        bad = adopted_open_plan(descendant, "development", ["next-final"],
+                dict(current, **{field:"0"*64}), "c"*32, extend_compiler=True)
+        with pytest.raises(a.AuthorityError, match="baseline subject|adoption lineage"):
+            auth.check_plan(auth.journal(), selector, a.canonical(bad))
+    bad = adopted_open_plan(descendant, "development", ["next-final"],
+                            current, "d"*32)
+    with pytest.raises(a.AuthorityError, match="extension"):
+        auth.check_plan(auth.journal(), selector, a.canonical(bad))
+    # A reordered/substituted prefix in an already generated envelope cannot
+    # retain its original pipeline/attempt/root identity.
+    for altered in (list(reversed(roots)), roots[:-1], roots[:-1]+["sha256:"+"0"*64]):
+        bad = json.loads(json.dumps(plan))
+        bad["compiler_lineage"]["local_roots"] = altered
+        with pytest.raises(a.AuthorityError, match="opening identity differs"):
+            auth.check_plan(auth.journal(), selector, a.canonical(bad))
 
     # Actual PR56 custody comparator permits fresh installation and boot,
     # but never a new imported baseline identity under the old approval.
