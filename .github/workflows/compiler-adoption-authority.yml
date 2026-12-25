@@ -22,8 +22,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: zog144/image-build
-          ref: 3d30d77b9a66c8efbbda546dd686edec6a7975f0
+          ref: 9794fc2cc7a6ff72bb93cba52d9ad95e86302131
           path: companions/image-build
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/build-record
+          ref: c2e7af62c78b0d7f8a9be66f697b169df5da0b72
+          path: companions/build-record
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -36,4 +42,4 @@ jobs:
           python -m pip wheel --no-deps ./observer-source --wheel-dir "$RUNNER_TEMP/observer-wheel"
           sudo "$(command -v python)" -m venv --copies /var/lib/zog-adoption-observer
           sudo /var/lib/zog-adoption-observer/bin/python -I -B -m pip --isolated install --no-index --no-deps --no-compile "$RUNNER_TEMP"/observer-wheel/*.whl
-      - run: sudo env PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/image-build/src" ZOG_TEST_OBSERVER_PYTHON=/var/lib/zog-adoption-observer/bin/python "$(command -v python)" -B -m pytest -q tests/test_compiler_adoption_authority.py
+      - run: sudo env PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/image-build/src:$GITHUB_WORKSPACE/companions/build-record/src" ZOG_TEST_OBSERVER_PYTHON=/var/lib/zog-adoption-observer/bin/python "$(command -v python)" -B -m pytest -q tests/test_compiler_adoption_authority.py

@@ -629,7 +629,7 @@ class Authority:
                  and all(isinstance(name, str) and name for name in members)
                  and len(set(members)) == len(members)
                  and isinstance(lineage["local_roots"], list)
-                 and all(isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key)
+                 and all(isinstance(key, str) and re.fullmatch("sha256:[0-9a-f]{64}", key)
                          for key in lineage["local_roots"])
                  and len(set(lineage["local_roots"])) == len(lineage["local_roots"])
                  and plan.get("extend_compiler") is True,
