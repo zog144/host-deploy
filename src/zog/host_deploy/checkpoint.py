@@ -233,7 +233,21 @@ def restore(archive, directory):
     staging = Path(tempfile.mkdtemp(prefix='.restore-', dir=target.parent))
     try:
         for name, data in files.items():
-            save(staging/name, json.loads(data))
+            # read_checkpoint already validated all content and checksums.
+            # Preserve the exact archived bytes: a resumed gateway claim
+            # checks the manifest's hashes, not reserialized JSON equivalence.
+            path = staging/name
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            descriptor = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
         descriptor = os.open(staging, os.O_DIRECTORY)
         try: os.fsync(descriptor)
         finally: os.close(descriptor)

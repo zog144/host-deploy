@@ -115,7 +115,9 @@ the distinct missing-checkpoint adoption operation.
    SSM IDs; compare the private restored job/manifest records with the
    frozen source. Keep the original source retired until verified. A
    completed exact-archive claim can be re-read without rolling back a
-   workspace that has subsequently gained new records. Different checkpoint,
+   workspace that has subsequently gained new records. Restore preserves
+   archived JSON bytes verbatim, so a claim interrupted after restore can
+   resume against the original file hashes even for noncanonical JSON. Different checkpoint,
    competing Host claim or released ownership is refused. A previous
    **gateway's** entire request ledger is not a direct workspace checkpoint:
    preserve that gateway's full state under separate writer exclusion, not

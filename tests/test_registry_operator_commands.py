@@ -158,6 +158,29 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(self.submit()['phase'], 'submission_uncertain')
         self.assertEqual(len(self.transport.sent), 1)
 
+    def test_actual_process_loss_during_submission(self):
+        self.enable()
+        src = str(Path(operator.__file__).resolve().parents[3])
+        # os._exit bypasses all Python finally/except cleanup. The kernel
+        # releases the workspace flock, but the pre-send intent must survive.
+        code = """
+import os, sys
+from zog.host_deploy.gateway.operator_commands import submit
+class Transport:
+    def __init__(self, host):
+        pass
+    def submit_command(self, script, seconds):
+        os._exit(73)
+submit(*sys.argv[1:], transport_factory=Transport)
+"""
+        child = subprocess.run([sys.executable, '-c', code, str(self.root), self.wid,
+                                REQUEST, 'echo hello'],
+                               env={**os.environ, 'PYTHONPATH': src}, check=False)
+        self.assertEqual(child.returncode, 73)
+        self.assertEqual(self.status()['phase'], 'submission_uncertain')
+        self.assertEqual(self.submit()['phase'], 'submission_uncertain')
+        self.assertEqual(self.transport.sent, [])
+
     def test_preparation_failure_can_retry_without_duplicate(self):
         self.enable()
         self.factory.side_effect = OSError('preflight unavailable')
@@ -194,6 +217,30 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(operator.run_status(other, self.wid, RUN), self.manifest)
         with self.assertRaises(RuntimeError):
             operator.workspace_status(self.root, self.wid)
+
+    def test_claim_recovery_preserves_noncanonical_source_bytes(self):
+        # A valid existing JSON file may not have been serialized by save().
+        other = self.base / 'original-with-compact-json'
+        ws = initialize(other, 'compact', None, self.host['region'])
+        host = {**self.host, 'workspace_id': ws['workspace_id'], 'instance_id': 'i-compact'}
+        raw = json.dumps(host, separators=(',', ':')).encode()
+        (other / 'host.json').write_bytes(raw)
+        save(other / 'launch.json', {'instance_id': host['instance_id'],
+                                    'account_id': host['account_id']})
+        archive = self.base / 'compact.zip'
+        checkpoint.export(other, archive, handoff=True)
+        from zog.host_deploy.gateway import ledger
+        real_save = ledger.save
+        def interrupted(path, value):
+            if Path(path).name == 'gateway-owner.json':
+                raise SystemExit('process stopped following workspace restore')
+            return real_save(path, value)
+        with patch.object(ledger, 'save', side_effect=interrupted):
+            with self.assertRaises(SystemExit):
+                claim_handoff(self.root, archive)
+        claimed = claim_handoff(self.root, archive)
+        self.assertTrue(claimed['owned'])
+        self.assertEqual((Path(claimed['workspace']) / 'host.json').read_bytes(), raw)
 
     def test_rejects_second_workspace_for_same_registered_instance(self):
         other = self.base / 'competing'
