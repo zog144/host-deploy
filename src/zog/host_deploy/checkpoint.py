@@ -10,6 +10,7 @@ import uuid
 import zipfile
 
 from .workspace import load, locked, save
+from .command_records import validate_command, validate_run
 
 MAXIMUM_BYTES = 16 * 1024 * 1024
 
@@ -22,7 +23,8 @@ def allowed(name):
         'adoption.json',
         'storage.json',
         'host-discover-install.json',
-    } or bool(re.fullmatch(r'(jobs|reboots|image-build-lanes)/[A-Za-z0-9_-]{1,80}\.json', name))
+    } or bool(re.fullmatch(r'(jobs|reboots|image-build-lanes)/[A-Za-z0-9_-]{1,80}\.json', name)) or bool(
+        re.fullmatch(r'(commands|runs)/[0-9a-f]{32}\.json', name))
 
 
 def validate(files):
@@ -97,6 +99,14 @@ def validate(files):
         if 'token' in discovery:
             raise ValueError('Enrollment credentials do not belong in checkpoints')
     for name, job in values.items():
+        if name.startswith(('commands/', 'runs/')):
+            if not host:
+                raise ValueError('checkpoint command or run has no host')
+            if name.startswith('commands/'):
+                validate_command(job, workspace['workspace_id'], host, Path(name).stem)
+            else:
+                validate_run(job, host, Path(name).stem)
+            continue
         if name.startswith('image-build-lanes/'):
             from .image_build_lanes import validate as validate_lane
             lane = job.get('lane')
@@ -127,13 +137,34 @@ def validate(files):
     return workspace
 
 
-def export(directory, output, handoff=False):
+def export(directory, output, handoff=False, *, run_manifests=()):
     output = Path(output).absolute()
     with locked(directory, allow_retired=True) as root:
         # A retired workspace may export the same frozen state again after a lost reply.
         load(root)
+        # Legacy runner manifests live outside the workspace. The operator
+        # supplies the final, fenced manifest explicitly; never guess command IDs.
+        if run_manifests:
+            if (root/'runs').is_symlink():
+                raise ValueError('unsafe legacy run directory')
+            host = json.loads((root/'host.json').read_text())
+            for source in run_manifests:
+                source = Path(source)
+                if source.is_symlink() or not source.is_file() or source.stat().st_size > MAXIMUM_BYTES:
+                    raise ValueError('unsafe legacy run manifest')
+                value = json.loads(source.read_bytes())
+                run_id = value['run_id']
+                validate_run(value, host, run_id)
+                destination = root/'runs'/(run_id+'.json')
+                if destination.exists() or destination.is_symlink():
+                    if destination.is_symlink() or json.loads(destination.read_text()) != value:
+                        raise ValueError('legacy run manifest conflicts with retained run')
+                elif (root/'retired.json').exists():
+                    raise ValueError('cannot add a run to a retired workspace')
+                else:
+                    save(destination, value)
         paths = [p for p in root.glob('*.json') if allowed(p.name)]
-        for folder in ['jobs','reboots','image-build-lanes']:
+        for folder in ['jobs','reboots','image-build-lanes','commands','runs']:
             if (root/folder).is_symlink():
                 raise ValueError('Unsafe checkpoint input')
             paths += list((root/folder).glob('*.json'))
@@ -173,10 +204,7 @@ def export(directory, output, handoff=False):
         return {'checkpoint': str(output), 'workspace_id': workspace['workspace_id'], 'retired': (root/'retired.json').exists()}
 
 
-def restore(archive, directory):
-    target = Path(directory).absolute()
-    if target.exists():
-        raise ValueError('Restore requires a new destination directory')
+def read_checkpoint(archive):
     with zipfile.ZipFile(archive) as source:
         entries = source.infolist()
         names = [item.filename for item in entries]
@@ -193,6 +221,14 @@ def restore(archive, directory):
     workspace = validate(files)
     if metadata['workspace_id'] != workspace['workspace_id']:
         raise ValueError('Checkpoint identity mismatch')
+    return workspace, files
+
+
+def restore(archive, directory):
+    target = Path(directory).absolute()
+    if target.exists():
+        raise ValueError('Restore requires a new destination directory')
+    workspace, files = read_checkpoint(archive)
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix='.restore-', dir=target.parent))
     try:
