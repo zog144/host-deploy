@@ -11,6 +11,7 @@ from ..workspace import save as atomic_save
 from .ledger import (
     LedgerConflict,
     accept,
+    active_request_ids,
     claim_handoff,
     dispatcher_lock,
     load_dispatch,
@@ -35,6 +36,7 @@ from .task_catalogue import load as load_task_catalogue
 from .generic_pipeline import advance as advance_generic, status as generic_status
 from .generic_reporting import progress as generic_progress
 from .protocol import RequestProtocolError, loads_request
+from .historical import inspect as inspect_historical, retire as retire_historical
 from .queues import (
     AWS_REGION,
     DEAD_LETTER_QUEUE_NAME,
@@ -142,13 +144,7 @@ class GatewayConsumer:
                 raise RuntimeError(
                     "reviewed generic catalogue changed: supervisor authorization revoked"
                 )
-        root = self.state_directory / "requests"
-        if not root.exists():
-            return None
-        for candidate in sorted(root.iterdir()):
-            if not candidate.is_dir() or candidate.is_symlink():
-                raise RuntimeError("unsafe gateway request directory")
-            request_id = candidate.name
+        for request_id in active_request_ids(self.state_directory):
             state = load_request(self.state_directory, request_id)
             if (state["request"]["operation"] != "build.submit"
                     or state["states"]["admission"] != "admitted"):
@@ -418,12 +414,32 @@ def main(argv=None):
     progress_cmd.add_argument("request_id")
 
     commands.add_parser("reconcile")
+    history = commands.add_parser("historical-inspect", help="Read-only gateway request evidence inspection")
+    history.add_argument("request_id", nargs="?")
+    retirement = commands.add_parser("historical-retire", help="Retire one independently reviewed obsolete request")
+    retirement.add_argument("request_id")
+    retirement.add_argument("--evidence-sha256", required=True)
+    retirement.add_argument("--review-reference", required=True)
+    retirement.add_argument("--confirm-obsolete", required=True, action="store_true",
+                            help="Confirm no outstanding operation after independent owner review")
 
     from .operator_commands import add_commands, dispatch_cli
     add_commands(commands)
     arguments = parser.parse_args(argv)
     state_directory = Path(arguments.state_directory)
     if dispatch_cli(arguments, state_directory):
+        return
+
+    if arguments.command == "historical-inspect":
+        print(json.dumps(inspect_historical(state_directory, arguments.request_id), sort_keys=True))
+        return
+    if arguments.command == "historical-retire":
+        print(json.dumps(retire_historical(
+            state_directory, arguments.request_id,
+            evidence_sha256=arguments.evidence_sha256,
+            review_reference=arguments.review_reference,
+            confirm_obsolete=arguments.confirm_obsolete,
+        ), sort_keys=True))
         return
 
     if arguments.command in {"run", "queue-status"}:
@@ -616,7 +632,8 @@ def main(argv=None):
         return
 
     if arguments.command == "reconcile":
-        result = reconcile_all(state_directory)
+        with dispatcher_lock(state_directory):
+            result = reconcile_all(state_directory)
         print(json.dumps({"requests": len(result)}, sort_keys=True))
         return
 
