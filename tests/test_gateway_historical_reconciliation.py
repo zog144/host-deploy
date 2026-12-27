@@ -165,12 +165,16 @@ def test_failed_terminal_dispatch_preserves_command_and_remote_result(tmp_path):
          "request_sha256": state["request_sha256"], "binding": binding, "binding_sha256": digest,
          "phase": "submitted", "prepared_at": AT, "attempt_started_at": AT,
          "command_id": "command-1", "submitted_at": AT})
-    result, digest = ledger._detached_json({"status": "failed"}, "result")
+    result, digest = ledger._detached_json({"schema": "host-deploy-direct-ssm-observation-v1",
+                                           "command_id": "command-1", "status": "Failed"}, "result")
     save(directory / "remote-result.json", {"schema": 1, "request_id": RID, "command_id": "command-1",
          "result": result, "result_sha256": digest, "completion": "failed", "recorded_at": AT})
+    save(directory / "dispatch-observation.json", {"schema": 1, "request_id": RID,
+         "command_id": "command-1", "observed_at": AT, "observation": result})
     before = contents(directory)
     assert historical.inspect(tmp_path)[0]["classification"] == "completed"
-    retire(tmp_path)
+    receipt = retire(tmp_path)
+    assert retire(tmp_path) == receipt
     assert contents(directory) == before
     assert ledger.reconcile_all(tmp_path) == []
 
@@ -340,6 +344,15 @@ def test_historical_project_terminal_receipt_and_send_intents(tmp_path):
     save(command, {"invalid": "substituted"})
     assert historical.inspect(tmp_path)[0]["classification"] == "uncertain"
     command.write_bytes(original)
+    observation_path = directory / "dispatch-observation.json"
+    save(observation_path, {"schema": 1, "request_id": RID,
+         "command_id": steps[-1]["command_id"], "observed_at": AT,
+         "observation": {"status": "Success"}})
+    assert historical.inspect(tmp_path)[0]["classification"] == "uncertain"
+    with pytest.raises(ValueError, match="uncertain"):
+        retire(tmp_path)
+    assert not historical.has_retirement(tmp_path, RID)
+    observation_path.unlink()  # disposable fixture only
     before = contents(tmp_path)
     retire(tmp_path)
     for name, data in before.items():
@@ -357,3 +370,290 @@ def test_transport_identity_conflict_is_not_obsolete(tmp_path):
     assert "SQS transport" in row["reason"]
     with pytest.raises(ValueError, match="uncertain"):
         retire(tmp_path)
+
+
+LATER = "2026-01-01T00:01:00Z"
+REV = "6" * 40
+PIPELINE = "5" * 32
+COMMAND = "original-command"
+
+
+def _terminal_fixture(root, *, completion="failed", project=False, running=False):
+    # Sanitized native shape: an old schema-1 request lacking source.
+    value = request()
+    value["parameters"]["task"] = "xcb-support-image-v1"
+    directory, state = store_state(root, value, (
+        ("admission", "admitted"), ("dispatch", "prepared"), ("dispatch", "submitted"),
+        ("completion", "pending"), ("completion", "running" if running else completion)))
+    binding = {"request_id": RID, "workspace_id": WORKSPACE}
+    if project:
+        remote = {"schema": "image-build-remote-operation-v1", "operation_id": RID,
+                  "operation": "pipeline.submit", "source": {"repository": "zog144/image-build"}}
+        binding.update(schema=4, target={"instance_id": "fixture", "region": "fixture",
+                                         "account_id": "fixture"}, project_root="/fixture/project",
+                       python_executable="/fixture/python", remote_request=remote,
+                       remote_request_sha256=hashlib.sha256(protocol.canonical_bytes(remote)).hexdigest())
+    binding, binding_sha = ledger._detached_json(binding, "binding")
+    dispatch = {"schema": 1, "request_id": RID, "request_sha256": state["request_sha256"],
+                "binding": binding, "binding_sha256": binding_sha, "phase": "submitted",
+                "prepared_at": AT, "attempt_started_at": AT, "command_id": COMMAND, "submitted_at": AT}
+    save(directory / "dispatch.json", dispatch)
+    return directory, dispatch
+
+
+def _result(directory, value, *, completion="failed", at=AT):
+    _, digest = ledger._detached_json(value, "result")
+    save(directory / "remote-result.json", {"schema": 1, "request_id": RID, "command_id": COMMAND,
+         "result": value, "result_sha256": digest, "completion": completion, "recorded_at": at})
+
+
+def _observation(directory, value, *, rid=RID, command=COMMAND, at=AT):
+    save(directory / "dispatch-observation.json", {"schema": 1, "request_id": rid,
+         "command_id": command, "observed_at": at, "observation": value})
+
+
+def _assert_blocked(root, directory):
+    before = contents(directory)
+    assert historical.inspect(root)[0]["classification"] == "uncertain"
+    with pytest.raises(ValueError, match="uncertain"):
+        retire(root)
+    assert not historical.has_retirement(root, RID)
+    assert contents(directory) == before
+    with pytest.raises(ledger.LedgerConflict, match="historical-inspect"):
+        ledger.reconcile_all(root)
+    assert contents(directory) == before
+
+
+@pytest.mark.parametrize("rid, command, value", [
+    (OTHER, "unrelated-command", {"status": "InProgress"}),
+    (RID, "unrelated-command", {"status": "Failed"}),
+    (RID, COMMAND, {"schema": "host-deploy-direct-ssm-observation-v1",
+                    "command_id": "unrelated-command", "status": "Failed"}),
+    (RID, COMMAND, {"status": "InProgress"}),
+    (RID, COMMAND, {"status": "Failed", "response_code": "not-an-integer"}),
+    (RID, COMMAND, {"status": "TimedOut"}),
+])
+def test_terminal_dispatch_observation_conflict_refused(tmp_path, rid, command, value):
+    directory, _ = _terminal_fixture(tmp_path)
+    _result(directory, {"status": "Failed"})
+    _observation(directory, value, rid=rid, command=command)
+    _assert_blocked(tmp_path, directory)
+
+
+def test_earlier_pending_ssm_observation_superseded_by_bound_later_result(tmp_path):
+    directory, _ = _terminal_fixture(tmp_path)
+    _observation(directory, {"status": "InProgress"})
+    _result(directory, {"status": "Failed"}, at=LATER)
+    before = contents(directory)
+    assert historical.inspect(tmp_path)[0]["classification"] == "completed"
+    first = retire(tmp_path)
+    assert retire(tmp_path) == first
+    assert contents(directory) == before
+    assert ledger.reconcile_all(tmp_path) == []
+
+
+def _project_latest(*, status="pending", uncertainty=True, inspection="old-inspection",
+                    evidence_sha="8" * 64):
+    return {"schema": "host-deploy-direct-ssm-observation-v1", "command_id": COMMAND,
+            "inspection_command_id": inspection, "compiler_instance_id": "fixture",
+            "status": "reconciled-project",
+            "producer": {"request_id": RID, "source_revision": REV, "pipeline_id": PIPELINE,
+                         "status": status, "uncertainty": uncertainty, "evidence_sha256": evidence_sha}}
+
+
+def test_same_identity_pending_project_observation_is_not_terminal(tmp_path):
+    directory, _ = _terminal_fixture(tmp_path, project=True)
+    _result(directory, {"status": "Failed"})
+    _observation(directory, _project_latest())
+    _assert_blocked(tmp_path, directory)
+
+
+def test_actual_pending_project_without_result_remains_active(tmp_path):
+    directory, _ = _terminal_fixture(tmp_path, project=True, running=True)
+    _observation(directory, _project_latest())
+    before = contents(directory)
+    assert historical.inspect(tmp_path)[0]["classification"] in {"active", "uncertain"}
+    with pytest.raises(ValueError, match="no retirement"):
+        retire(tmp_path)
+    assert not historical.has_retirement(tmp_path, RID)
+    assert contents(directory) == before
+    with pytest.raises(ledger.LedgerConflict, match="historical-inspect"):
+        ledger.reconcile_all(tmp_path)
+
+
+def _legacy_failed_receipt(dispatch):
+    return {"schema": "host-deploy-image-build-receipt-v1", "request_id": RID,
+            "remote_request_sha256": dispatch["binding"]["remote_request_sha256"],
+            "result_sha256": "c" * 64, "result_bytes": 512,
+            "result": {"status": "failed", "pipeline_id": PIPELINE, "source_revision": REV,
+                       "recipe_identity": None, "selected_generation": None, "terminal_outcome": "failed",
+                       "failure": {"type": "fixture", "reason": "fixture failure"},
+                       "allowed_next_operations": [], "uncertainty": False, "attempt_ids": [],
+                       "reconciliation_required": False}}
+
+
+def test_completed_ssm_call_with_legacy_failed_build_preserved(tmp_path):
+    directory, dispatch = _terminal_fixture(tmp_path, completion="completed", project=True)
+    _result(directory, _legacy_failed_receipt(dispatch), completion="completed")
+    _observation(directory, {"schema": "host-deploy-direct-ssm-observation-v1",
+                            "command_id": COMMAND, "status": "Success"})
+    before = contents(directory)
+    assert historical.inspect(tmp_path)[0]["classification"] == "completed"
+    first = retire(tmp_path)
+    assert first == retire(tmp_path)
+    assert contents(directory) == before
+    assert ledger.reconcile_all(tmp_path) == []
+
+
+def _legacy_claim(dispatch, *, pipeline=PIPELINE):
+    return {"schema": "host-deploy-project-current-legacy-receipt-v1", "request_id": RID,
+            "command_id": COMMAND, "compiler_instance_id": "fixture",
+            "remote_request_sha256": dispatch["binding"]["remote_request_sha256"],
+            "source_repository": "zog144/image-build", "source_revision": REV,
+            "pipeline_id": pipeline, "producer_status": "pending",
+            "result_sha256": "c" * 64, "result_bytes": 512, "receipt_sha256": "b" * 64,
+            "declared_result_sha256": "c" * 64, "declared_result_bytes": 512,
+            "compilation_authorized": False, "raw_result_digest_verified": False,
+            "selected_project_observation_required": True,
+            "producer": {"request_id": RID, "source_revision": REV, "pipeline_id": pipeline,
+                         "status": "pending", "uncertainty": True}}
+
+
+def _claim(directory, dispatch, value):
+    _, digest = ledger._detached_json(value, "claim")
+    save(directory / "original-ssm-receipt-claim.json", {"schema": 1, "request_id": RID,
+         "command_id": COMMAND, "binding_sha256": dispatch["binding_sha256"],
+         "claim_sha256": digest, "claim": value})
+
+
+def _readback(*, pipeline=PIPELINE, inspection="new-inspection"):
+    evidence = {"request_sha256": "a" * 64, "pipeline_sha256": "b" * 64,
+                "result_sha256": "c" * 64, "attempt_statuses": {}}
+    evidence["evidence_sha256"] = hashlib.sha256(protocol.canonical_bytes(evidence)).hexdigest()
+    return {"schema": "host-deploy-project-current-observation-v1",
+            "command_id": COMMAND, "inspection_command_id": inspection, "compiler_instance_id": "fixture",
+            "project_root": "/fixture/project", "project_owner_uid": 24201, "source_revision": REV,
+            "pipeline_id": pipeline, "pipeline_status": "pending", "attempt_ids": [],
+            "producer_status": "failed", "terminal_outcome": "failed", "terminal_confirmed": True,
+            "evidence": evidence}
+
+
+@pytest.mark.parametrize("latest", ["typed-pending", "project-pending", "project-terminal"])
+def test_consistent_original_claim_and_later_terminal_readback(tmp_path, latest):
+    directory, dispatch = _terminal_fixture(tmp_path, project=True)
+    claim = _legacy_claim(dispatch)
+    _claim(directory, dispatch, claim)
+    result = _readback()
+    _result(directory, result, at=LATER)
+    if latest == "typed-pending":
+        old = dict(claim)
+        old.pop("receipt_sha256")
+        _observation(directory, old)
+    elif latest == "project-pending":
+        _observation(directory, _project_latest())
+    else:
+        _observation(directory, _project_latest(status="failed", uncertainty=False,
+            inspection="new-inspection", evidence_sha=result["evidence"]["evidence_sha256"]), at=LATER)
+    before = contents(directory)
+    assert historical.inspect(tmp_path)[0]["classification"] == "completed"
+    first = retire(tmp_path)
+    assert first == retire(tmp_path)
+    assert contents(directory) == before
+    assert ledger.reconcile_all(tmp_path) == []
+
+
+@pytest.mark.parametrize("change", ["foreign_claim", "foreign_pipeline", "unresolved_latest",
+                                    "bad_readback_hash", "changed_typed_claim"])
+def test_conflicting_project_claim_or_readback_refused(tmp_path, change):
+    directory, dispatch = _terminal_fixture(tmp_path, project=True)
+    claim = _legacy_claim(dispatch)
+    result = _readback()
+    actual_latest = _project_latest(status="failed", uncertainty=False, inspection="new-inspection",
+                                   evidence_sha=result["evidence"]["evidence_sha256"])
+    if change == "foreign_claim":
+        claim["compiler_instance_id"] = "foreign"
+    elif change == "foreign_pipeline":
+        claim = _legacy_claim(dispatch, pipeline=OTHER)
+    elif change == "unresolved_latest":
+        actual_latest = _project_latest()
+    elif change == "bad_readback_hash":
+        result["evidence"]["result_sha256"] = "d" * 64
+    elif change == "changed_typed_claim":
+        actual_latest = dict(claim, result_bytes=513, declared_result_bytes=513)
+    _claim(directory, dispatch, claim)
+    _result(directory, result, at=LATER)
+    _observation(directory, actual_latest, at=LATER)
+    _assert_blocked(tmp_path, directory)
+
+
+def test_exact_lock_only_disposition_is_not_a_request(tmp_path):
+    directory = tmp_path / "requests" / RID
+    directory.mkdir(parents=True)
+    lock = directory / "request.lock"
+    lock.touch()
+    status = lock.stat()
+    row = historical.inspect(tmp_path)[0]
+    assert row["classification"] == "lock_only_candidate"
+    assert row["schema"] == "lock-only"
+    assert row["evidence"][0]["path"] == "request.lock"
+    assert "states" not in row
+    with pytest.raises(ledger.LedgerConflict, match="historical-inspect"):
+        ledger.reconcile_all(tmp_path)
+    first = retire(tmp_path)
+    assert first["disposition"] == "lock_only_non_request"
+    assert first["prior_classification"] == "lock_only_candidate"
+    assert first == retire(tmp_path)
+    assert list(directory.iterdir()) == [lock]
+    assert lock.stat().st_ino == status.st_ino and lock.read_bytes() == b""
+    assert ledger.reconcile_all(tmp_path) == []
+    with pytest.raises(ledger.LedgerConflict, match="retired"):
+        ledger.accept(tmp_path, request(historical_form=False), message_id="duplicate", receive_count=1)
+    assert not (directory / "state.json").exists()
+    lock.unlink()  # disposable fixture: missing retired evidence must fail closed
+    with pytest.raises(ValueError, match="evidence differs"):
+        ledger.reconcile_all(tmp_path)
+
+
+@pytest.mark.parametrize("extra", ["none", "bytes", "unexpected", "intent", "reservation", "corrupt_state"])
+def test_not_proved_lock_only_is_refused(tmp_path, extra):
+    directory = tmp_path / "requests" / RID
+    directory.mkdir(parents=True)
+    lock = directory / "request.lock"
+    if extra != "none":
+        lock.touch()
+    if extra == "bytes":
+        lock.write_text("not empty")
+    elif extra == "unexpected":
+        (directory / "unknown.json").write_text("{}")
+    elif extra == "intent":
+        save(tmp_path / "generic-operation-send-intents" / (RID + "--" + OTHER + ".json"), {"intent": True})
+    elif extra == "reservation":
+        save(tmp_path / "graphical-stage-once" / "old--graphics-fonts-image-v1.json",
+             {"request_id": RID})
+    elif extra == "corrupt_state":
+        save(directory / "state.json", {"invalid": True})
+    before = contents(directory)
+    row = historical.inspect(tmp_path)[0]
+    assert row["classification"] == "uncertain"
+    with pytest.raises(ValueError):
+        retire(tmp_path)
+    assert not historical.has_retirement(tmp_path, RID)
+    assert contents(directory) == before
+    if extra == "none":
+        assert not lock.exists()
+
+
+def test_lock_only_disposition_installed_cli(tmp_path):
+    directory = tmp_path / "requests" / RID
+    directory.mkdir(parents=True)
+    (directory / "request.lock").touch()
+    command = ["host-deploy-gateway", "--state-directory", str(tmp_path)]
+    row = json.loads(subprocess.check_output(command + ["historical-inspect", RID], text=True))[0]
+    assert row["classification"] == "lock_only_candidate"
+    args = command + ["historical-retire", RID, "--evidence-sha256", row["evidence_sha256"],
+                      "--review-reference", "fixture-review", "--confirm-obsolete"]
+    receipt = json.loads(subprocess.check_output(args, text=True))
+    assert receipt["disposition"] == "lock_only_non_request"
+    assert receipt == json.loads(subprocess.check_output(args, text=True))
+    assert json.loads(subprocess.check_output(command + ["reconcile"], text=True)) == {"requests": 0}
+    assert [path.name for path in directory.iterdir()] == ["request.lock"]

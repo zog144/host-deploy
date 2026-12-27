@@ -21,6 +21,14 @@ _ID = re.compile(r"[0-9a-f]{32}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}")
 _TERMINAL = {"completed", "failed", "timed_out", "cancelled"}
+_RETIREMENTS = {"obsolete_candidate": "obsolete", "completed": "obsolete",
+                "lock_only_candidate": "lock_only_non_request"}
+_PROJECT_CLAIMS = {"host-deploy-project-current-legacy-receipt-v1",
+                   "host-deploy-project-current-normalized-receipt-v1"}
+_DIRECT_OBSERVATION = "host-deploy-direct-ssm-observation-v1"
+_PROJECT_OBSERVATION = "host-deploy-project-current-observation-v1"
+_SSM_TERMINAL = {"Failed": "failed", "TimedOut": "timed_out", "Cancelled": "cancelled"}
+_SSM_PENDING = {"Pending", "InProgress", "Delayed", "Cancelling", "InvocationDoesNotExist"}
 _BASIC = {"state.json", "transport.json", "admission.json"}
 _EXECUTION = {"dispatch.json", "runtime-preflight.json", "dispatch-observation.json",
               "remote-result.json", "generic-pipeline.json", "original-ssm-receipt-claim.json"}
@@ -111,11 +119,12 @@ def _snapshot(root, request_id):
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("missing or unsafe historical request directory")
     files = []
+    state_present = (directory / "state.json").exists() or (directory / "state.json").is_symlink()
     def measure(path, name):
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("unsafe historical request evidence entry")
-        if name == "request.lock" and info.st_size == 0:
+        if state_present and name == "request.lock" and info.st_size == 0:
             return
         digest = hashlib.sha256()
         with path.open("rb") as stream:
@@ -157,7 +166,22 @@ def _snapshot(root, request_id):
                 owner = None
             if not isinstance(owner, str) or not _ID.fullmatch(owner) or owner == request_id:
                 measure(path, "gateway/" + stages.name + "/" + path.name)
-    return directory, files, hashlib.sha256(protocol.canonical_bytes(files)).hexdigest()
+    if not state_present:
+        # A lock-only directory supplies no lane/task with which to select an
+        # external stage reservation. Check the retained owners by identity.
+        stages = _directory(root, "graphical-stage-once")
+        if stages.exists():
+            for path in sorted(stages.iterdir()):
+                if path.name == ".lock":
+                    continue
+                try:
+                    owner = _json(path)["request_id"]
+                except (OSError, TypeError, KeyError, AttributeError, ValueError):
+                    owner = None
+                if not isinstance(owner, str) or not _ID.fullmatch(owner) or owner == request_id:
+                    measure(path, "gateway/" + stages.name + "/" + path.name)
+    manifest = files if state_present else {"request_id": request_id, "evidence": files}
+    return directory, files, hashlib.sha256(protocol.canonical_bytes(manifest)).hexdigest()
 
 
 def _json(path):
@@ -268,6 +292,360 @@ def _validate_generic_receipt(binding, step):
     return receipt
 
 
+def _ssm_status(value, command_id):
+    """Read only the PR64 direct or PR64/PR76 ordinary SSM observation."""
+    if not isinstance(value, dict):
+        raise ValueError("invalid SSM observation")
+    if value.get("schema") == _DIRECT_OBSERVATION:
+        if set(value) != {"schema", "command_id", "status"} or value["command_id"] != command_id:
+            raise ValueError("direct SSM observation identity differs")
+    elif (not {"status"} <= set(value)
+          or set(value) - {"status", "status_details", "response_code", "stderr_tail"}
+          or ("status_details" in value and (not isinstance(value["status_details"], str)
+                                              or len(value["status_details"]) > 128))
+          or ("stderr_tail" in value and (not isinstance(value["stderr_tail"], str)
+                                          or len(value["stderr_tail"]) > 2000))
+          or ("response_code" in value and type(value["response_code"]) is not int)):
+        raise ValueError("invalid SSM observation fields")
+    status = value["status"]
+    if status not in _SSM_PENDING | set(_SSM_TERMINAL) | {"Success"}:
+        raise ValueError("unknown SSM observation status")
+    if status == "Success" and value.get("response_code", 0) != 0:
+        raise ValueError("successful transport has conflicting response code")
+    return status
+
+
+def _producer(value, request_id, *, readback=False):
+    fields = {"request_id", "source_revision", "pipeline_id", "status", "uncertainty"}
+    if readback:
+        fields.add("evidence_sha256")
+    if (set(value) != fields or value["request_id"] != request_id
+            or not isinstance(value["source_revision"], str)
+            or not re.fullmatch(r"[0-9a-f]{40}", value["source_revision"])
+            or (value["pipeline_id"] is not None and
+                (not isinstance(value["pipeline_id"], str) or not _ID.fullmatch(value["pipeline_id"])))
+            or value["status"] not in {"pending", "completed", "failed", "released"}
+            or type(value["uncertainty"]) is not bool
+            or (readback and (not isinstance(value["evidence_sha256"], str)
+                              or not _DIGEST.fullmatch(value["evidence_sha256"])))):
+        raise ValueError("historical producer identity differs")
+    return value
+
+
+def _project_claim(value, dispatch, *, historical=False):
+    # Same binding checks as accepted PR64's _validate_project_claim. A
+    # provisional legacy claim is not a verified raw producer result.
+    binding = dispatch["binding"]
+    schema = value["schema"]
+    fields = {"schema", "request_id", "command_id", "compiler_instance_id",
+              "remote_request_sha256", "source_repository", "source_revision", "pipeline_id",
+              "producer_status", "result_sha256", "result_bytes", "receipt_sha256",
+              "raw_result_digest_verified", "selected_project_observation_required", "producer"}
+    if schema == "host-deploy-project-current-legacy-receipt-v1":
+        fields |= {"declared_result_sha256", "declared_result_bytes", "compilation_authorized"}
+    if historical and "receipt_sha256" not in value:
+        fields.remove("receipt_sha256")
+    if (set(value) != fields or binding.get("schema") != 4 or schema not in _PROJECT_CLAIMS
+            or value["request_id"] != dispatch["request_id"]
+            or value["command_id"] != dispatch["command_id"]
+            or value["compiler_instance_id"] != binding["target"]["instance_id"]
+            or value["remote_request_sha256"] != binding["remote_request_sha256"]
+            or value["source_repository"] != binding["remote_request"]["source"]["repository"]
+            or type(value["result_bytes"]) is not int or not 1 <= value["result_bytes"] <= 131072
+            or not isinstance(value["result_sha256"], str) or not _DIGEST.fullmatch(value["result_sha256"])
+            or value["raw_result_digest_verified"] is not
+                (schema == "host-deploy-project-current-normalized-receipt-v1")
+            or value["selected_project_observation_required"] is not True):
+        raise ValueError("original Project claim does not match dispatch")
+    producer = _producer(value["producer"], dispatch["request_id"])
+    if (producer["source_revision"] != value["source_revision"]
+            or producer["pipeline_id"] != value["pipeline_id"]
+            or producer["status"] != value["producer_status"]):
+        raise ValueError("original Project claim producer differs")
+    if schema == "host-deploy-project-current-legacy-receipt-v1" and (
+            value["declared_result_sha256"] != value["result_sha256"]
+            or value["declared_result_bytes"] != value["result_bytes"]
+            or value["compilation_authorized"] is not False):
+        raise ValueError("legacy Project claim differs")
+    if not historical or "receipt_sha256" in value:
+        if not isinstance(value["receipt_sha256"], str) or not _DIGEST.fullmatch(value["receipt_sha256"]):
+            raise ValueError("original Project receipt digest differs")
+    return producer
+
+
+def _compatible_producer(original, later):
+    # An original receipt with no pipeline may be refined by a later
+    # protected readback. A terminal original outcome cannot be reversed.
+    if (original["request_id"] != later["request_id"]
+            or original["source_revision"] != later["source_revision"]
+            or (original["pipeline_id"] is not None and original["pipeline_id"] != later["pipeline_id"])
+            or (original["status"] != "pending" and not original["uncertainty"]
+                and original["status"] != later["status"])):
+        raise ValueError("retained Project producer identity or outcome differs")
+
+
+def _project_readback(result, dispatch, completion):
+    binding = dispatch["binding"]
+    evidence = result["evidence"]
+    evidence_sha = hashlib.sha256(protocol.canonical_bytes(
+        {key: value for key, value in evidence.items() if key != "evidence_sha256"})).hexdigest()
+    if (set(result) != {"schema", "command_id", "inspection_command_id", "compiler_instance_id",
+                        "project_root", "project_owner_uid", "source_revision", "pipeline_id",
+                        "pipeline_status", "attempt_ids", "producer_status", "terminal_outcome",
+                        "terminal_confirmed", "evidence"}
+            or binding.get("schema") != 4
+            or result["schema"] != _PROJECT_OBSERVATION
+            or result["command_id"] != dispatch["command_id"]
+            or not isinstance(result["inspection_command_id"], str)
+            or not result["inspection_command_id"] or result["inspection_command_id"] == dispatch["command_id"]
+            or result["compiler_instance_id"] != binding["target"]["instance_id"]
+            or result["project_root"] != binding["project_root"]
+            or type(result["project_owner_uid"]) is not int or result["project_owner_uid"] != 24201  # accepted PR64 selected compiler Project owner
+            or result["terminal_confirmed"] is not True
+            or evidence["evidence_sha256"] != evidence_sha
+            or not isinstance(evidence.get("request_sha256"), str)
+            or not _DIGEST.fullmatch(evidence["request_sha256"])
+            or (result["pipeline_id"] is not None and
+                (not isinstance(evidence.get("pipeline_sha256"), str)
+                 or not _DIGEST.fullmatch(evidence["pipeline_sha256"])))
+            or (result["pipeline_id"] is None and evidence.get("pipeline_sha256") is not None)):
+        raise ValueError("historical protected Project readback differs")
+    if completion == "completed":
+        if (result["producer_status"] != "completed" or result["terminal_outcome"] != "success"
+                or result["pipeline_status"] != "complete" or not isinstance(result["attempt_ids"], list)
+                or not result["attempt_ids"] or not isinstance(evidence.get("attempt_statuses"), dict)
+                or set(evidence["attempt_statuses"]) != set(result["attempt_ids"])):
+            raise ValueError("protected Project completion differs")
+    elif completion == "failed":
+        if (result["producer_status"] != "failed" or not isinstance(result["terminal_outcome"], str)
+                or not result["terminal_outcome"] or result["pipeline_status"] != "pending"
+                or not isinstance(evidence.get("result_sha256"), str)
+                or not _DIGEST.fullmatch(evidence["result_sha256"])):
+            raise ValueError("protected Project failure differs")
+    else:
+        raise ValueError("unsupported protected Project outcome")
+    return _producer({"request_id": dispatch["request_id"], "source_revision": result["source_revision"],
+                      "pipeline_id": result["pipeline_id"], "status": result["producer_status"],
+                      "uncertainty": False, "evidence_sha256": evidence_sha},
+                     dispatch["request_id"], readback=True)
+
+
+def _retained_producer_receipt(result, dispatch, completion):
+    binding = dispatch["binding"]
+    expected = {"schema", "request_id", "remote_request_sha256", "result_sha256", "result_bytes", "result"}
+    normalized = result.get("result_representation") == "normalized-summary-v1"
+    if (set(result) != (expected | {"result_representation"} if normalized else expected)
+            or result["schema"] != "host-deploy-image-build-receipt-v1"
+            or result["request_id"] != dispatch["request_id"]
+            or result["remote_request_sha256"] != binding["remote_request_sha256"]
+            or not isinstance(result["result_sha256"], str) or not _DIGEST.fullmatch(result["result_sha256"])
+            or type(result["result_bytes"]) is not int or not 1 <= result["result_bytes"] <= 131072):
+        raise ValueError("historical producer receipt differs")
+    observed = result["result"]
+    if binding.get("schema") == 4:
+        if normalized:
+            _validate_generic_receipt(binding, {"result": result, "request": binding["remote_request"],
+                                               "operation_id": dispatch["request_id"],
+                                               "request_sha256": binding["remote_request_sha256"]})
+        else:
+            # Earlier direct forwarding classified the call as completed
+            # even when its returned producer status was failed. Its raw
+            # result digest is not reconstructed from the reduced summary.
+            fields = {"status", "pipeline_id", "source_revision", "recipe_identity",
+                      "selected_generation", "terminal_outcome", "failure",
+                      "allowed_next_operations", "uncertainty", "attempt_ids", "reconciliation_required"}
+            if set(observed) != fields or binding["remote_request"]["source"] != {"repository": "zog144/image-build"}:
+                raise ValueError("unrecognized legacy producer summary")
+    else:
+        from .image_build_execution import parse_receipt
+        parse_receipt(json.dumps(result), binding)
+    producer = _producer({"request_id": dispatch["request_id"],
+                          "source_revision": observed["source_revision"],
+                          "pipeline_id": observed["pipeline_id"], "status": observed["status"],
+                          "uncertainty": observed["uncertainty"]}, dispatch["request_id"])
+    outcome = {"completed": "completed", "failed": "failed", "released": "cancelled"}.get(producer["status"])
+    if (producer["uncertainty"] or observed.get("reconciliation_required") is True
+            or outcome is None or (completion != outcome and not
+                (binding.get("schema") == 4 and not normalized and completion == "completed"
+                 and outcome == "failed") and not
+                (completion == "timed_out" and outcome == "failed"
+                 and observed.get("terminal_outcome") in {"timeout", "timed_out"}))):
+        raise ValueError("retained producer result is unresolved or contradicts completion")
+    return producer
+
+
+def _check_project_inspections(directory, names, dispatch, readback, observation):
+    """Reconcile any retained PR64 protected inspection triplets, not remote jobs."""
+    inspection_names = {name for name in names if name.startswith("project-inspection-")}
+    if not inspection_names:
+        return
+    if readback is None or dispatch["binding"].get("schema") != 4:
+        raise ValueError("inspection evidence lacks terminal Project readback")
+    matched = [re.fullmatch(r"project-inspection-([0-9]{4})\.(intent|command|done)\.json", name)
+               for name in inspection_names]
+    if not all(matched):
+        raise ValueError("unknown protected inspection record")
+    numbers = sorted({int(match[1]) for match in matched})
+    if numbers != list(range(1, len(numbers) + 1)) or len(numbers) > 64:
+        raise ValueError("invalid protected inspection history")
+    binding = dispatch["binding"]
+    successes, commands, operations = set(), set(), set()
+    for number in numbers:
+        prefix = f"project-inspection-{number:04d}"
+        intent = _json(directory / (prefix + ".intent.json"))
+        command = _json(directory / (prefix + ".command.json"))
+        done = _json(directory / (prefix + ".done.json"))
+        operation_id = intent["inspection_operation_id"]
+        command_id = command["command_id"]
+        if (set(intent) != {"schema", "request_id", "original_command_id", "target",
+                            "project_root", "python_executable", "pipeline_id", "frozen_binding_sha256",
+                            "script_sha256", "timeout_seconds", "inspection_operation_id"}
+                or intent["schema"] != "host-deploy-protected-project-observation-intent-v1"
+                or intent["request_id"] != dispatch["request_id"]
+                or intent["original_command_id"] != dispatch["command_id"]
+                or intent["target"] != {key: binding["target"][key] for key in ("instance_id", "region", "account_id")}
+                or intent["project_root"] != binding["project_root"]
+                or intent["python_executable"] != binding["python_executable"]
+                or intent["pipeline_id"] not in (None, readback["pipeline_id"])
+                or intent["frozen_binding_sha256"] != dispatch["binding_sha256"]
+                or not isinstance(intent["script_sha256"], str) or not _DIGEST.fullmatch(intent["script_sha256"])
+                or intent["timeout_seconds"] != 120
+                or not isinstance(operation_id, str) or not _ID.fullmatch(operation_id)
+                or operation_id in operations or not isinstance(command_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9-]{1,128}", command_id)
+                or command_id in commands or command_id == dispatch["command_id"]
+                or command != {"schema": "host-deploy-protected-project-observation-command-v1",
+                               "inspection_operation_id": operation_id, "command_id": command_id}
+                or done != {"schema": "host-deploy-protected-project-observation-finished-v1",
+                            "inspection_operation_id": operation_id, "command_id": command_id,
+                            "status": done.get("status")}
+                or done["status"] not in {"Success", "Failed", "Cancelled", "TimedOut"}):
+            raise ValueError("protected inspection evidence is inconsistent or incomplete")
+        operations.add(operation_id)
+        commands.add(command_id)
+        if done["status"] == "Success":
+            successes.add(command_id)
+    if (readback["inspection_command_id"] not in successes
+            or (observation is not None and observation.get("status") == "reconciled-project"
+                and observation["inspection_command_id"] not in successes)):
+        raise ValueError("retained readback has no matching successful inspection")
+
+
+def _reconcile_terminal_observation(directory, state, dispatch, names):
+    """Validate present optional evidence; never write or poll the original command."""
+    from .ledger import _detached_json
+    completion = state["states"]["completion"]
+    result = producer = claim = observation = None
+    recorded_at = observed_at = None
+    result_kind = None
+    if "remote-result.json" in names:
+        record = _json(directory / "remote-result.json")
+        result, digest = _detached_json(record["result"], "remote result receipt")
+        if (set(record) != {"schema", "request_id", "command_id", "result_sha256",
+                            "completion", "recorded_at", "result"}
+                or type(record["schema"]) is not int or record["schema"] != 1 or record["request_id"] != state["request_id"]
+                or record["command_id"] != dispatch["command_id"]
+                or record["completion"] != completion or record["result_sha256"] != digest):
+            raise ValueError("terminal result does not match dispatch")
+        recorded_at = protocol._timestamp(record["recorded_at"])
+        if result.get("schema") == _PROJECT_OBSERVATION:
+            producer = _project_readback(result, dispatch, completion)
+            result_kind = "readback"
+        elif result.get("schema") == "host-deploy-image-build-receipt-v1":
+            producer = _retained_producer_receipt(result, dispatch, completion)
+            result_kind = "producer"
+        else:
+            status = _ssm_status(result, dispatch["command_id"])
+            if _SSM_TERMINAL.get(status) != completion:
+                raise ValueError("transport-only result does not match terminal state")
+            result_kind = "transport"
+    if "original-ssm-receipt-claim.json" in names:
+        retained = _json(directory / "original-ssm-receipt-claim.json")
+        claim, digest = _detached_json(retained["claim"], "original SSM receipt claim")
+        if (set(retained) != {"schema", "request_id", "command_id", "binding_sha256", "claim_sha256", "claim"}
+                or type(retained["schema"]) is not int or retained["schema"] != 1 or retained["request_id"] != state["request_id"]
+                or retained["command_id"] != dispatch["command_id"]
+                or retained["binding_sha256"] != dispatch["binding_sha256"]
+                or retained["claim_sha256"] != digest):
+            raise ValueError("original SSM receipt claim identity or digest differs")
+        _project_claim(claim, dispatch)
+    if "dispatch-observation.json" in names:
+        envelope = _json(directory / "dispatch-observation.json")
+        if (set(envelope) != {"schema", "request_id", "command_id", "observed_at", "observation"}
+                or type(envelope["schema"]) is not int or envelope["schema"] != 1 or envelope["request_id"] != state["request_id"]
+                or envelope["command_id"] != dispatch["command_id"]
+                or not isinstance(envelope["observation"], dict)):
+            raise ValueError("dispatch observation request or CommandId differs")
+        observed_at = protocol._timestamp(envelope["observed_at"])
+        observation = envelope["observation"]
+        if observation.get("schema") in _PROJECT_CLAIMS:
+            _project_claim(observation, dispatch, historical=True)
+            if claim is not None:
+                expected = dict(claim)
+                if "receipt_sha256" not in observation:
+                    expected.pop("receipt_sha256")
+                if observation != expected:
+                    raise ValueError("retained original Project claims conflict")
+            else:
+                claim = observation
+            if (result_kind == "readback" and (claim["producer"]["uncertainty"]
+                    or claim["producer"]["status"] == "pending") and recorded_at <= observed_at):
+                raise ValueError("provisional original observation has no later terminal readback")
+        elif observation.get("status") == "reconciled-project":
+            if (observation.get("schema") != _DIRECT_OBSERVATION or dispatch["binding"].get("schema") != 4
+                    or observation["command_id"] != dispatch["command_id"]
+                    or observation["compiler_instance_id"] != dispatch["binding"]["target"]["instance_id"]
+                    or not isinstance(observation["inspection_command_id"], str)
+                    or not observation["inspection_command_id"] or observation["inspection_command_id"] == dispatch["command_id"]
+                    or set(observation) != {"schema", "command_id", "inspection_command_id",
+                                            "compiler_instance_id", "status", "producer"}):
+                raise ValueError("retained Project observation identity differs")
+            prior = _producer(observation["producer"], dispatch["request_id"], readback=True)
+            if claim is not None:
+                _compatible_producer(claim["producer"], prior)
+            if result_kind != "readback":
+                raise ValueError("Project observation requires verified retained readback")
+            _compatible_producer(prior, producer)
+            if prior["uncertainty"] or prior["status"] == "pending":
+                # Only later same-Project terminal evidence can supersede a
+                # pending selected-Project readback, never a static SSM receipt.
+                if recorded_at <= observed_at or result["inspection_command_id"] == observation["inspection_command_id"]:
+                    raise ValueError("unresolved Project observation has no later terminal evidence")
+            elif (prior != producer or result["inspection_command_id"] != observation["inspection_command_id"]):
+                raise ValueError("terminal Project observation conflicts with readback")
+        else:
+            status = _ssm_status(observation, dispatch["command_id"])
+            if status in _SSM_PENDING:
+                if result_kind is None or recorded_at <= observed_at:
+                    raise ValueError("nonterminal SSM observation has no later terminal evidence")
+            elif status == "Success":
+                if result_kind not in {"producer", "readback"}:
+                    raise ValueError("successful transport does not establish producer completion")
+            elif (result_kind == "producer" or
+                  (result_kind != "readback" and _SSM_TERMINAL[status] != completion)):
+                raise ValueError("terminal SSM observation contradicts retained result")
+            elif result_kind == "readback" and recorded_at <= observed_at:
+                raise ValueError("original transport failure has no later Project readback")
+    if claim is not None:
+        if producer is None:
+            raise ValueError("original Project claim lacks terminal producer evidence")
+        _compatible_producer(claim["producer"], producer)
+        if result_kind == "producer":
+            _, receipt_digest = _detached_json(result, "original SSM receipt")
+            if (claim["raw_result_digest_verified"] is not True
+                    or claim.get("receipt_sha256") != receipt_digest
+                    or claim["result_sha256"] != result["result_sha256"]
+                    or claim["result_bytes"] != result["result_bytes"]
+                    or claim["producer"] != producer):
+                raise ValueError("original Project claim and receipt differ or remain provisional")
+        elif result_kind != "readback":
+            raise ValueError("original Project claim is unresolved")
+    # Check all optional inspection triplets before assigning terminal eligibility.
+    _check_project_inspections(directory, names, dispatch,
+                               result if result_kind == "readback" else None, observation)
+    return result_kind, result
+
+
 def _classify(directory, state, files):
     # A failed generic supervisor does not necessarily mean a remote build
     # is terminal (e.g. inspection budget exhausted). Do not infer it.
@@ -298,6 +676,11 @@ def _classify(directory, state, files):
             from .generic_pipeline import _read
             generic = _read(directory, dispatch["binding"], state["request_id"])
             steps = generic["stages"]
+            if local_names & {"dispatch-observation.json", "original-ssm-receipt-claim.json", "remote-result.json"}:
+                # A generic journal has per-stage CommandIds, not a submitted
+                # parent dispatch. PR64/76 observation writers require the
+                # original submitted parent and cannot create these receipts.
+                return "uncertain", "generic journal has conflicting parent dispatch evidence"
             if (dispatch["phase"] == "prepared" and stages["dispatch"] == "prepared"
                     and generic["phase"] in {"completed", "failed"} and steps
                     and [step["name"] for step in steps[:3]] == ["capabilities", "snapshot", "submit"]
@@ -339,29 +722,15 @@ def _classify(directory, state, files):
                 return "uncertain", "generic journal does not establish a terminal producer outcome"
             return "active", "generic operation has not completed"
         if (dispatch["phase"] == "submitted" and stages["dispatch"] == "submitted"
-                and stages["completion"] in _TERMINAL and local_names <= _BASIC | _EXECUTION):
+                and stages["completion"] in _TERMINAL
+                and {name for name in local_names if not name.startswith("project-inspection-")}
+                    <= _BASIC | _EXECUTION):
             if not _matches_external_intents(directory.parents[1], external, state, dispatch, []):
                 return "uncertain", "separate historical send or reservation evidence requires reconciliation"
-            if "original-ssm-receipt-claim.json" in names:
-                claim = _json(directory / "original-ssm-receipt-claim.json")
-                _, digest = _detached_json(claim["claim"], "original SSM receipt claim")
-                if (set(claim) != {"schema", "request_id", "command_id", "binding_sha256",
-                                   "claim_sha256", "claim"}
-                        or claim["schema"] != 1 or claim["request_id"] != state["request_id"]
-                        or claim["command_id"] != dispatch["command_id"]
-                        or claim["binding_sha256"] != dispatch["binding_sha256"]
-                        or claim["claim_sha256"] != digest
-                        or claim["claim"]["request_id"] != state["request_id"]
-                        or claim["claim"]["command_id"] != dispatch["command_id"]):
-                    return "uncertain", "original SSM receipt claim identity or digest differs"
-            if "remote-result.json" in names:
-                result = _json(directory / "remote-result.json")
-                _, digest = _detached_json(result["result"], "remote result receipt")
-                if (result["schema"] != 1 or result["request_id"] != state["request_id"]
-                        or result["command_id"] != dispatch["command_id"]
-                        or result["completion"] != stages["completion"]
-                        or result["result_sha256"] != digest):
-                    return "uncertain", "terminal result does not match dispatch"
+            try:
+                _reconcile_terminal_observation(directory, state, dispatch, names)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+                return "uncertain", "retained dispatch observation, result or original claim is inconsistent or unresolved"
             return "completed", "terminal ledger history and dispatch retained; external confirmation required"
         if stages["dispatch"] == "submission_uncertain" or stages["completion"] == "recovery_blocked":
             return "uncertain", "operation has unresolved recovery state"
@@ -375,6 +744,13 @@ def _observe(root, request_id):
     result = {"request_id": request_id, "evidence_sha256": digest,
               "evidence": files, "schema": "unrecognized", "classification": "uncertain",
               "reason": "state is missing or does not match a recognized historical contract"}
+    if files == [{"path": "request.lock", "kind": "file", "size": 0,
+                  "sha256": hashlib.sha256(b"").hexdigest()}]:
+        # Not an admitted request: no state, dispatch, result, or associated
+        # external intent. Only a separately reviewed exclusion is possible.
+        result["schema"] = "lock-only"
+        result["classification"] = "lock_only_candidate"
+        result["reason"] = "empty lock only; owner must confirm no request or outstanding operation"
     try:
         raw = _json(directory / "state.json")
         if isinstance(raw, dict):
@@ -419,8 +795,9 @@ def verified_retirement(root, request_id):
         "schema", "request_id", "evidence_sha256", "review_reference", "retired_at",
         "disposition", "prior_classification"
     } or type(receipt["schema"]) is not int or receipt["schema"] != 1
-            or receipt["request_id"] != request_id or receipt["disposition"] != "obsolete"
-            or receipt["prior_classification"] not in {"obsolete_candidate", "completed"}
+            or receipt["request_id"] != request_id
+            or receipt["prior_classification"] not in _RETIREMENTS
+            or receipt["disposition"] != _RETIREMENTS[receipt["prior_classification"]]
             or not isinstance(receipt["review_reference"], str)
             or not _REFERENCE.fullmatch(receipt["review_reference"])):
         raise ValueError("invalid gateway retirement receipt: " + request_id)
@@ -465,6 +842,11 @@ def retire(root, request_id, *, evidence_sha256, review_reference, confirm_obsol
     with dispatcher_lock(root) as root:
         if request_id not in request_ids(root):
             raise ValueError("historical request does not exist")
+        directory = root / "requests" / request_id
+        # Do not create the very lock which would be the only evidence of a
+        # non-request. An empty directory is not an observed lock-only record.
+        if not (directory / "state.json").exists() and not (directory / "request.lock").is_file():
+            raise ValueError("missing historical state and original request lock")
         with request_lock(root, request_id, allow_retired=True):
             observation = _observe(root, request_id)
             if evidence_sha256 != observation["evidence_sha256"]:
@@ -475,7 +857,7 @@ def retire(root, request_id, *, evidence_sha256, review_reference, confirm_obsol
                     raise ValueError("retirement already bound to another review")
                 _fsync_directory(root / "retired-requests")
                 return existing
-            if observation["classification"] not in {"obsolete_candidate", "completed"}:
+            if observation["classification"] not in _RETIREMENTS:
                 raise ValueError("historical request remains " + observation["classification"]
                                  + "; no retirement without resolved execution evidence")
             path = retirement_path(root, request_id)
@@ -483,7 +865,7 @@ def retire(root, request_id, *, evidence_sha256, review_reference, confirm_obsol
             _fsync_directory(root)
             receipt = {"schema": 1, "request_id": request_id,
                        "evidence_sha256": evidence_sha256, "review_reference": review_reference,
-                       "retired_at": utc_now(), "disposition": "obsolete",
+                       "retired_at": utc_now(), "disposition": _RETIREMENTS[observation["classification"]],
                        "prior_classification": observation["classification"]}
             save(path, receipt)
             return receipt

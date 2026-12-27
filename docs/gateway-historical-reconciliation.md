@@ -33,8 +33,18 @@ states (when available) and a classification:
   completion and only basic local ledger evidence. It is not automatically
   obsolete; an owner must independently determine it is no longer wanted.
 - `completed`: matching terminal dispatch evidence, or a generic terminal
-  producer outcome; external confirmation of no outstanding activity is still
-  required.
+  producer outcome. Present observations, claims, and protected Project
+  readback/inspection evidence must agree with the original operation.
+  Transport Success does not mean producer success. A pending observation
+  requires later, matching terminal evidence; a pending Project cannot be
+  resolved by reinterpreting an old SSM receipt. External confirmation of no
+  outstanding activity is still required.
+- `lock_only_candidate`: exactly one existing empty regular, single-link
+  `request.lock`, with no request state, other local evidence or associated
+  historical reservation/send intent. It is **not** a request. Independently
+  confirm no outstanding activity or request before selecting its identity
+  for exclusion. An empty directory or corrupt/missing state with other
+  evidence is not eligible.
 - `active`: prepared or nonterminal execution; refuse retirement.
 - `uncertain`: unsupported history or insufficient/conflicting execution
   evidence; refuse retirement and return the diagnostic for further review.
@@ -47,8 +57,8 @@ A schema mismatch is not itself evidence of obsolescence.
 
 ## Explicit retirement and recovery
 
-For each independently reviewed obsolete candidate or completed request,
-record the specific owner decision (including the absence of outstanding
+For each independently reviewed obsolete candidate, completed request, or
+proved lock-only non-request, record the specific owner decision (including the absence of outstanding
 execution) in existing administrative records. Supply a nonsecret reference
 to that decision and the exact dry-run evidence SHA-256:
 
@@ -66,6 +76,10 @@ All original request and execution
 evidence remains in `requests/<request-id>/`; only an empty coordination lock
 may be created if absent. No original bytes or identifiers are rewritten. The
 receipt is an exclusion and identity tombstone, not new execution authority.
+For a lock-only non-request the receipt records disposition
+`lock_only_non_request`, the exact identity-bound lock evidence digest, and the
+prior classification `lock_only_candidate`. This requires the original lock
+to exist; it does not create request state, move the lock or delete anything.
 Every subsequent ordinary request access refuses the identity, including
 duplicate deliveries. The receipt is checked against retained evidence before
 startup reconciliation or supervised advancement can exclude the request.
@@ -86,3 +100,8 @@ it retains normal PR76 admission and dispatch-recovery semantics for active
 requests. No queue, AWS, workspace or job changes are made by the two historical
 commands. A genuinely uncertain or unsupported native record must be reviewed
 with its retained evidence; it cannot be suppressed by a force option.
+
+An already-submitted historical Project with unresolved producer status
+remains a restart blocker. Neither an old CommandId, a successful earlier
+inspection command, nor a review reference alone supplies terminal producer
+evidence. No administrative force-retire or automatic replay is provided.
