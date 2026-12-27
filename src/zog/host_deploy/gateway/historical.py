@@ -430,6 +430,97 @@ def _project_readback(result, dispatch, completion):
                      dispatch["request_id"], readback=True)
 
 
+def _historical_terminal_pipeline_failure(result):
+    """Validate the accepted image-build _evidence() terminal failure shape.
+
+    The authenticated original SSM receipt binds the producer operation and
+    pipeline; the evidence locator must belong to an attempt named by that
+    same result. A checksum alone cannot establish a terminal failure.
+    """
+    failure = result.get("failure")
+    if type(failure) is not dict or len(protocol.canonical_bytes(failure)) > 4096:
+        return False
+    kind = failure.get("kind")
+    common = {"kind", "exit_code", "journal_reference",
+              "process_cleanup_complete", "locator"}
+    if kind == "command-exit":
+        if set(failure) != common or result.get("terminal_outcome") != "nonzero-exit":
+            return False
+    elif kind == "controller-outcome":
+        if set(failure) != common | {"outcome", "job_id", "signal"}:
+            return False
+        outcome = failure["outcome"]
+        job = failure["job_id"]
+        if (outcome not in ("nonzero-exit", "signal", "timeout", "fault", "cancelled")
+                or result.get("terminal_outcome") != outcome
+                or type(job) is not str or not 1 <= len(job) <= 128
+                or any(ord(c) < 33 or ord(c) == 127 for c in job)):
+            return False
+        signal = failure["signal"]
+        if signal is not None and (type(signal) is not int or signal <= 0):
+            return False
+        if outcome == "signal" and signal is None:
+            return False
+    else:
+        return False
+    if failure["process_cleanup_complete"] is not True:
+        return False
+    exit_code = failure["exit_code"]
+    if exit_code is not None and type(exit_code) is not int:
+        return False
+    if (result.get("terminal_outcome") == "nonzero-exit"
+            and (type(exit_code) is not int or exit_code == 0)):
+        return False
+    journal = failure["journal_reference"]
+    if journal is not None and (type(journal) is not str
+                                or not 1 <= len(journal) <= 2048
+                                or any(ord(c) < 32 or ord(c) == 127 for c in journal)):
+        return False
+    locator = failure["locator"]
+    if (type(locator) is not str or not 1 <= len(locator) <= 2048
+            or any(ord(c) < 32 or ord(c) == 127 for c in locator)
+            or "\\" in locator):
+        return False
+    parts = locator.split("/")
+    attempts = result.get("attempt_ids")
+    suffix = ".execution.json" if kind == "command-exit" else ".observation.json"
+    if (len(parts) < 4 or parts[:2] != ["image-build", "attempts"]
+            or any(part in ("", ".", "..") for part in parts)
+            or not parts[-1].endswith(suffix)
+            or type(attempts) is not list or not 1 <= len(attempts) <= 24
+            or any(type(item) is not str or not item or "/" in item
+                   or item in (".", "..") for item in attempts)
+            or parts[2] not in attempts):
+        return False
+    return True
+
+
+
+def _normalized_project_terminal(result):
+    """Only the terminal branches of accepted PR64's Project-current classifier."""
+    if (result.get("operation_type") != "pipeline.submit"
+            or result.get("uncertainty") is not False
+            or result.get("reconciliation_required") is not False
+            or result.get("missing_evidence_count") != 0):
+        return None
+    status, outcome = result["status"], result.get("terminal_outcome")
+    owned = isinstance(result["pipeline_id"], str) and _ID.fullmatch(result["pipeline_id"])
+    if status == "completed":
+        return "completed" if owned and outcome == "success" and result.get("failure") is None else None
+    if status == "failed":
+        if owned:
+            return "failed" if _historical_terminal_pipeline_failure(result) else None
+        failure = result.get("failure")
+        if (result["pipeline_id"] is None and isinstance(failure, dict)
+                and isinstance(failure.get("type"), str) and failure["type"]
+                and isinstance(failure.get("reason"), str) and failure["reason"]
+                and "kind" not in failure and outcome in (None, "failed", "request-error")):
+            return "failed"
+    if status == "released" and owned and outcome == "released":
+        return "cancelled"
+    return None
+
+
 def _retained_producer_receipt(result, dispatch, completion):
     binding = dispatch["binding"]
     expected = {"schema", "request_id", "remote_request_sha256", "result_sha256", "result_bytes", "result"}
@@ -447,6 +538,8 @@ def _retained_producer_receipt(result, dispatch, completion):
             _validate_generic_receipt(binding, {"result": result, "request": binding["remote_request"],
                                                "operation_id": dispatch["request_id"],
                                                "request_sha256": binding["remote_request_sha256"]})
+            if _normalized_project_terminal(observed) != completion:
+                raise ValueError("normalized Project producer terminal outcome is not established")
         else:
             # Earlier direct forwarding classified the call as completed
             # even when its returned producer status was failed. Its raw
@@ -616,7 +709,9 @@ def _reconcile_terminal_observation(directory, state, dispatch, names):
         else:
             status = _ssm_status(observation, dispatch["command_id"])
             if status in _SSM_PENDING:
-                if result_kind is None or recorded_at <= observed_at:
+                if (result_kind is None or recorded_at <= observed_at
+                        or (result_kind == "producer" and dispatch["binding"].get("schema") == 4
+                            and result.get("result_representation") != "normalized-summary-v1")):
                     raise ValueError("nonterminal SSM observation has no later terminal evidence")
             elif status == "Success":
                 if result_kind not in {"producer", "readback"}:

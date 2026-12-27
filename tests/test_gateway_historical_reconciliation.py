@@ -657,3 +657,83 @@ def test_lock_only_disposition_installed_cli(tmp_path):
     assert receipt == json.loads(subprocess.check_output(args, text=True))
     assert json.loads(subprocess.check_output(command + ["reconcile"], text=True)) == {"requests": 0}
     assert [path.name for path in directory.iterdir()] == ["request.lock"]
+
+
+def _inspection_triplet(directory, dispatch, number, command_id, *, done=True):
+    binding = dispatch["binding"]
+    op = format(number, "032x")
+    prefix = f"project-inspection-{number:04d}"
+    intent = {"schema": "host-deploy-protected-project-observation-intent-v1",
+              "request_id": RID, "original_command_id": COMMAND, "target": binding["target"],
+              "project_root": binding["project_root"], "python_executable": binding["python_executable"],
+              "pipeline_id": PIPELINE, "frozen_binding_sha256": dispatch["binding_sha256"],
+              "script_sha256": "d" * 64, "timeout_seconds": 120, "inspection_operation_id": op}
+    command = {"schema": "host-deploy-protected-project-observation-command-v1",
+               "inspection_operation_id": op, "command_id": command_id}
+    save(directory / (prefix + ".intent.json"), intent)
+    save(directory / (prefix + ".command.json"), command)
+    if done:
+        save(directory / (prefix + ".done.json"), {
+            "schema": "host-deploy-protected-project-observation-finished-v1",
+            "inspection_operation_id": op, "command_id": command_id, "status": "Success"})
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_protected_inspection_triplets_match_actual_readback(tmp_path, complete):
+    directory, dispatch = _terminal_fixture(tmp_path, project=True)
+    _claim(directory, dispatch, _legacy_claim(dispatch))
+    _observation(directory, _project_latest())
+    _result(directory, _readback(), at=LATER)
+    _inspection_triplet(directory, dispatch, 1, "old-inspection")
+    _inspection_triplet(directory, dispatch, 2, "new-inspection", done=complete)
+    if not complete:
+        _assert_blocked(tmp_path, directory)
+        return
+    before = contents(directory)
+    assert historical.inspect(tmp_path)[0]["classification"] == "completed"
+    first = retire(tmp_path)
+    assert first == retire(tmp_path)
+    assert contents(directory) == before
+    assert ledger.reconcile_all(tmp_path) == []
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_normalized_original_project_receipt_claim_reconciled(tmp_path, conflicting):
+    directory, dispatch = _terminal_fixture(tmp_path, project=True)
+    remote = dispatch["binding"]["remote_request"]
+    reviewed = dict(remote, source=dict(remote["source"], revision=REV))
+    result = {"schema": "image-build-remote-result-v1", "operation_id": RID,
+              "operation_type": "pipeline.submit", "source_repository": "zog144/image-build",
+              "source_revision": REV, "pipeline_id": None, "status": "failed",
+              "terminal_outcome": "request-error", "failure": {"type": "fixture", "reason": "fixture"},
+              "uncertainty": False, "allowed_next_operations": [], "missing_evidence_count": 0,
+              "reconciliation_required": False, "source_evidence": {
+                  "schema": "host-deploy-project-current-source-v1", "repository": "zog144/image-build",
+                  "revision": REV, "request_sha256": hashlib.sha256(protocol.canonical_bytes(reviewed) + b"\n").hexdigest()}}
+    data = protocol.canonical_bytes(result)
+    receipt = {"schema": "host-deploy-image-build-receipt-v1", "request_id": RID,
+               "remote_request_sha256": dispatch["binding"]["remote_request_sha256"],
+               "result_sha256": hashlib.sha256(data).hexdigest(), "result_bytes": len(data),
+               "result_representation": "normalized-summary-v1", "result": result}
+    _, receipt_sha = ledger._detached_json(receipt, "receipt")
+    claim = {"schema": "host-deploy-project-current-normalized-receipt-v1", "request_id": RID,
+             "command_id": COMMAND, "compiler_instance_id": "fixture",
+             "remote_request_sha256": dispatch["binding"]["remote_request_sha256"],
+             "source_repository": "zog144/image-build", "source_revision": REV,
+             "pipeline_id": None, "producer_status": "failed", "result_sha256": receipt["result_sha256"],
+             "result_bytes": receipt["result_bytes"], "receipt_sha256": "d" * 64 if conflicting else receipt_sha,
+             "raw_result_digest_verified": True, "selected_project_observation_required": True,
+             "producer": {"request_id": RID, "source_revision": REV, "pipeline_id": None,
+                          "status": "failed", "uncertainty": False}}
+    _result(directory, receipt)
+    _claim(directory, dispatch, claim)
+    _observation(directory, claim)
+    if conflicting:
+        _assert_blocked(tmp_path, directory)
+        return
+    before = contents(directory)
+    assert historical.inspect(tmp_path)[0]["classification"] == "completed"
+    first = retire(tmp_path)
+    assert first == retire(tmp_path)
+    assert contents(directory) == before
+    assert ledger.reconcile_all(tmp_path) == []
