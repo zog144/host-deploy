@@ -35,7 +35,10 @@ def store_state(root, value, transitions=()):
         state["history"].append({"stage": stage, "from": before, "to": target, "at": AT})
     directory = root / "requests" / value["request_id"]
     save(directory / "state.json", state)
-    save(directory / "transport.json", {"original": True})
+    save(directory / "transport.json", {"schema": 1, "request_id": value["request_id"],
+         "request_sha256": state["request_sha256"], "first_seen_at": AT,
+         "deliveries": [{"message_id": "original", "receive_count": 1, "last_seen_at": AT}],
+         "acknowledgement": "acked", "acknowledgement_at": AT})
     return directory, state
 
 
@@ -117,7 +120,9 @@ def test_restart_excludes_retired_and_preserves_identity_and_bytes(tmp_path, mon
 def test_changed_evidence_and_conflicting_retirement_refused(tmp_path):
     directory, _ = store_state(tmp_path, request())
     digest = historical.inspect(tmp_path)[0]["evidence_sha256"]
-    save(directory / "transport.json", {"original": False})
+    transport = json.loads((directory / "transport.json").read_text())
+    transport["deliveries"][0]["receive_count"] = 2
+    save(directory / "transport.json", transport)
     with pytest.raises(ValueError, match="changed"):
         retire(tmp_path, digest=digest)
     receipt = retire(tmp_path)
@@ -340,3 +345,15 @@ def test_historical_project_terminal_receipt_and_send_intents(tmp_path):
     for name, data in before.items():
         assert (tmp_path / name).read_bytes() == data
     assert ledger.reconcile_all(tmp_path) == []
+
+
+def test_transport_identity_conflict_is_not_obsolete(tmp_path):
+    directory, _ = store_state(tmp_path, request())
+    transport = json.loads((directory / "transport.json").read_text())
+    transport["request_id"] = OTHER
+    save(directory / "transport.json", transport)
+    row = historical.inspect(tmp_path)[0]
+    assert row["classification"] == "uncertain"
+    assert "SQS transport" in row["reason"]
+    with pytest.raises(ValueError, match="uncertain"):
+        retire(tmp_path)

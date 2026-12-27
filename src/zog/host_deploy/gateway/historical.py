@@ -276,6 +276,16 @@ def _classify(directory, state, files):
     external = {name for name in names if name.startswith("gateway/")}
     local_names = names - external
     stages = state["states"]
+    if "transport.json" in names:
+        try:
+            transport = _json(directory / "transport.json")
+            if (transport["schema"] != 1 or transport["request_id"] != state["request_id"]
+                    or transport["request_sha256"] != state["request_sha256"]
+                    or not isinstance(transport["deliveries"], list)
+                    or transport["acknowledgement"] not in {"pending", "delete_attempting", "acked", "delete_uncertain"}):
+                raise ValueError("transport identity differs")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return "uncertain", "SQS transport evidence is inconsistent or unsupported"
     if stages["dispatch"] == "not_started" and stages["completion"] == "not_started":
         if names <= _BASIC:
             return "obsolete_candidate", "no dispatch or execution evidence; owner must confirm obsolescence"
@@ -372,7 +382,10 @@ def _observe(root, request_id):
         try:
             state = protocol.validate_state(raw)
             result["schema"] = "current-v1"
-        except (ValueError, TypeError, KeyError, AttributeError):
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            # Protocol errors contain fixed validation labels, not request values.
+            result["current_schema_refusal"] = (str(error) if isinstance(error, protocol.RequestProtocolError)
+                                                else "malformed current state")
             state = protocol._validate_state_with_request(raw, _historical_request)
             result["schema"] = "historical-pr64-v1"
             request = state["request"]
