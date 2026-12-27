@@ -325,6 +325,12 @@ def _apply(states, stage, target):
 
 def validate_state(record):
     """Validate a durable state record by replaying its transition history."""
+    return _validate_state_with_request(record, validate_request)
+
+
+def _validate_state_with_request(record, request_validator):
+    # Historical inspection can replay the identical history without admitting
+    # its request to the current protocol.
     _exact(
         record,
         {"schema", "request_id", "request_sha256", "request", "states", "history"},
@@ -332,10 +338,10 @@ def validate_state(record):
     )
     if record["schema"] != SCHEMA or type(record["schema"]) is not int:
         raise RequestProtocolError("unsupported state schema")
-    request = validate_request(record["request"])
+    request = request_validator(record["request"])
     if record["request_id"] != request["request_id"]:
         raise RequestProtocolError("state request identity mismatch")
-    if record["request_sha256"] != request_digest(request):
+    if record["request_sha256"] != hashlib.sha256(canonical_bytes(request)).hexdigest():
         raise RequestProtocolError("state request digest mismatch")
     _exact(record["states"], INITIAL_STATES, "states")
     for stage, value in record["states"].items():

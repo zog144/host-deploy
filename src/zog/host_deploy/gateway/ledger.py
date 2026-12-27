@@ -16,6 +16,7 @@ from .. import checkpoint
 from ..workspace import load as load_workspace
 from ..workspace import locked as locked_workspace
 from ..workspace import save
+from .historical import has_retirement, request_ids, verified_retirement
 from .protocol import (
     RequestProtocolError,
     new_state,
@@ -70,13 +71,19 @@ def dispatcher_lock(root):
 
 
 @contextmanager
-def request_lock(root, request_id):
+def request_lock(root, request_id, *, allow_retired=False):
     root = ensure_root(root)
     request_id = _identity(request_id, "request_id")
+    if not allow_retired and has_retirement(root, request_id):
+        raise LedgerConflict("gateway request identity is retired: " + request_id)
     directory = root / "requests" / request_id
+    if directory.is_symlink() or (directory / "request.lock").is_symlink():
+        raise LedgerConflict("unsafe gateway request lock")
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "request.lock").open("a") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
+        if not allow_retired and has_retirement(root, request_id):
+            raise LedgerConflict("gateway request identity is retired: " + request_id)
         yield directory
 
 
@@ -338,19 +345,28 @@ def reconcile_request(root, request_id, *, at=None):
             return state
 
 
+def active_request_ids(root, *, strict=False):
+    """Verify dispositions before excluding any historical request."""
+    return [rid for rid in request_ids(root, strict=strict) if verified_retirement(root, rid) is None]
+
+
 def reconcile_all(root, *, at=None):
     root = ensure_root(root)
-    directory = root / "requests"
-    if not directory.exists():
-        return []
+    ids = active_request_ids(root)
+    # Check every active request before making any admission decision. A
+    # historical schema mismatch is not authorization to advance another row.
+    for rid in ids:
+        try:
+            load_request(root, rid)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise LedgerConflict(
+                "gateway request " + rid + " requires inspection: historical-inspect"
+            ) from error
     results = []
-    for path in sorted(directory.iterdir()):
-        if not path.is_dir() or not _HEX_32.fullmatch(path.name):
-            continue
-        reconcile_request(root, path.name, at=at)
-        results.append(reconcile_dispatch(root, path.name, at=at))
+    for rid in ids:
+        reconcile_request(root, rid, at=at)
+        results.append(reconcile_dispatch(root, rid, at=at))
     return results
-
 
 
 _DISPATCH_PHASES = {
@@ -1020,11 +1036,15 @@ def summary(root):
     failures = root / "failures"
     states = {}
     count = 0
+    retired = 0
     if requests.exists():
         for path in requests.iterdir():
             if not path.is_dir() or not _HEX_32.fullmatch(path.name):
                 continue
             try:
+                if verified_retirement(root, path.name) is not None:
+                    retired += 1
+                    continue
                 state = validate_state(json.loads((path / "state.json").read_text()))
             except (OSError, ValueError, RequestProtocolError):
                 states["invalid"] = states.get("invalid", 0) + 1
@@ -1041,4 +1061,7 @@ def summary(root):
     failure_count = 0
     if failures.exists():
         failure_count = sum(1 for path in failures.rglob("*.json") if path.is_file())
-    return {"requests": count, "states": states, "failure_evidence": failure_count}
+    result = {"requests": count, "states": states, "failure_evidence": failure_count}
+    if retired:
+        result["retired_requests"] = retired
+    return result
