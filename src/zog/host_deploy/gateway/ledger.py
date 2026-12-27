@@ -202,6 +202,41 @@ def record_failure(root, *, message_id, receive_count, body, error, at=None):
     return path
 
 
+def ssh_workspace_reserved(root, workspace_id):
+    """Canonical SSH custody also reserves incomplete or unsafe destinations."""
+    workspace_id = _identity(workspace_id, "workspace_id")
+    return os.path.lexists(Path(root) / "ssh-workspaces" / workspace_id)
+
+
+def refuse_ssh_custody(root, workspace_id):
+    # Call before any new legacy handoff/adoption publication under the shared
+    # adoption.lock. An SSH directory is an identity reservation, not EC2.
+    if ssh_workspace_reserved(root, workspace_id):
+        raise RuntimeError("workspace identity already belongs to SSH custody")
+
+
+def legacy_workspace_reserved(root, workspace_id):
+    """Include prepared adoption intent, even before its workspace exists."""
+    root = Path(root)
+    workspace_id = _identity(workspace_id, "workspace_id")
+    if (os.path.lexists(root / "workspaces" / workspace_id)
+            or os.path.lexists(root / "ownership" / (workspace_id + ".json"))):
+        return True
+    for path in (root / "adoptions").glob("*.json"):
+        if not _HEX_32.fullmatch(path.stem):
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("unsafe retained legacy adoption record")
+        record = json.loads(path.read_text())
+        if (not isinstance(record, dict) or record.get("schema") != 1
+                or record.get("operation_id") != path.stem):
+            raise RuntimeError("invalid retained legacy adoption record")
+        retained = _identity(record.get("workspace_id"), "adoption workspace_id")
+        if retained == workspace_id:
+            return True
+    return False
+
+
 def _owner_path(workspace):
     return Path(workspace) / "gateway-owner.json"
 
@@ -243,6 +278,8 @@ def owned_workspace(root, workspace_id):
             raise RuntimeError("invalid gateway ownership record")
         if record["phase"] != "owned":
             return None
+    if ssh_workspace_reserved(root, workspace_id):
+        raise RuntimeError("ambiguous SSH and SSM workspace identity")
     workspace = load_workspace(path)
     if workspace["workspace_id"] != workspace_id:
         raise RuntimeError("gateway workspace identity mismatch")
@@ -849,6 +886,7 @@ def _claim_handoff(root, archive):
     root = ensure_root(root)
     archive = Path(archive).resolve()
     metadata, workspace_id = _checkpoint_handoff_metadata(archive)
+    refuse_ssh_custody(root, workspace_id)
     digest = _file_sha256(archive)
     ownership_path = root / "ownership" / (workspace_id + ".json")
     target = root / "workspaces" / workspace_id
