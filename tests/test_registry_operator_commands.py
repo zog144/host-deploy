@@ -313,6 +313,69 @@ claim_handoff(sys.argv[1], sys.argv[2])
                 self.assertEqual(claim_handoff(self.root, archive), claimed)
                 self.assertTrue((source / 'retired.json').is_file())
 
+    def test_hard_exit_after_marker_status_is_read_only_and_exact_retry(self):
+        source = self.base / 'source-marker'
+        ws = initialize(source, 'marker', None, self.host['region'])
+        wid = ws['workspace_id']
+        host = {**self.host, 'workspace_id': wid, 'instance_id': 'i-marker'}
+        (source / 'host.json').write_text(json.dumps(host, separators=(',', ':')))
+        save(source / 'launch.json', {'instance_id': host['instance_id'],
+                                     'account_id': host['account_id']})
+        save(source / 'jobs' / 'retained.json', {
+            'job_id': 'd' * 32, 'host': host, 'name': 'retained',
+            'remote_directory': '/var/lib/host-deploy/jobs/' + 'd' * 32,
+            'unit': 'host-deploy-job-' + 'd' * 32 + '.service', 'state': 'submitted'})
+        archive = self.base / 'marker.zip'
+        checkpoint.export(source, archive, handoff=True)
+        src = str(Path(operator.__file__).resolve().parents[3])
+        code = """
+import os, sys
+from pathlib import Path
+from zog.host_deploy.gateway import ledger
+real = ledger.save
+def stop(path, value):
+    real(path, value)
+    if Path(path).name == 'gateway-owner.json':
+        os._exit(79)
+ledger.save = stop
+ledger.claim_handoff(sys.argv[1], sys.argv[2])
+"""
+        child = subprocess.run([sys.executable, '-c', code, str(self.root), str(archive)],
+                               env={**os.environ, 'PYTHONPATH': src})
+        self.assertEqual(child.returncode, 79)
+        target = self.root / 'workspaces' / wid
+        owner = self.root / 'ownership' / (wid + '.json')
+        original_owner = owner.read_bytes()
+        self.assertEqual(json.loads(original_owner)['phase'], 'prepared')
+        self.assertTrue((target / 'gateway-owner.json').is_file())
+        self.assertTrue((source / 'retired.json').is_file())
+        before = {p.relative_to(target): p.read_bytes() for p in target.rglob('*') if p.is_file()}
+        self.assertNotIn(wid, operator.workspaces(self.root)['workspaces'])
+        with self.assertRaisesRegex(RuntimeError, 'not owned'):
+            operator.workspace_status(self.root, wid)
+        with self.assertRaisesRegex(RuntimeError, 'not owned'):
+            operator.enable(self.root, wid, transport_factory=self.factory)
+        self.factory.assert_not_called()
+        if importlib.util.find_spec('boto3'):
+            args = ['host-deploy-gateway', '--state-directory', str(self.root)]
+            listed = subprocess.check_output(args + ['registry-workspaces'], text=True)
+            self.assertNotIn(wid, json.loads(listed)['workspaces'])
+            refused = subprocess.run(args + ['registry-status', wid], capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn('not owned', refused.stderr)
+        self.assertEqual(owner.read_bytes(), original_owner)
+        self.assertEqual({p.relative_to(target): p.read_bytes() for p in target.rglob('*') if p.is_file()}, before)
+        self.assertFalse((target / 'workspace.lock').exists())
+        claimed = claim_handoff(self.root, archive)
+        self.assertTrue(claimed['owned'])
+        self.assertEqual(json.loads(owner.read_text())['phase'], 'owned')
+        for name, data in checkpoint.read_checkpoint(archive)[1].items():
+            self.assertEqual((target / name).read_bytes(), data)
+        self.assertTrue((source / 'retired.json').is_file())
+        self.assertIn(wid, operator.workspaces(self.root)['workspaces'])
+        self.assertEqual(operator.workspace_status(self.root, wid)['jobs'], ['retained'])
+        self.assertEqual(claim_handoff(self.root, archive), claimed)
+
     def test_atomic_restore_refuses_competing_empty_destination(self):
         source = self.base / 'empty-source'
         ws = initialize(source, 'empty', None, self.host['region'])

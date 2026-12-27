@@ -123,7 +123,12 @@ the distinct missing-checkpoint adoption operation.
    a competing canonical workspace; the durable prepared claim instead
    retains its exact Host identity and excludes competing handoff/adoption.
    Retry the exact archive after interruption before or after publication
-   under the same ownership lock. Do not remove
+   under the same ownership lock. A published workspace marker is not
+   completed custody until the retained ownership record reaches
+   `owned`. While that record is `prepared`, registry listing omits the
+   workspace and status/enable/command operations refuse without creating
+   a workspace lock or changing the restored bytes; retry the exact archive.
+   Do not remove
    hidden staging merely to retry. An independently existing destination,
    including an unproven empty directory left by obsolete code, is refused;
    retain it for explicitly fenced reconciliation rather than deleting it.

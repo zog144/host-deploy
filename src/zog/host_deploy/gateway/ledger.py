@@ -225,6 +225,23 @@ def owned_workspace(root, workspace_id):
         "owner": "host-deploy-gateway",
     }:
         raise RuntimeError("invalid gateway workspace ownership marker")
+    # Handoff publishes the workspace marker before the final ownership
+    # record. During that crash-recovery window the marker is not authority.
+    # Check before callers can acquire (and thereby create) workspace.lock.
+    # Historical marker-only gateway workspaces retain their legacy behavior;
+    # a retained ownership record, when present, is authoritative.
+    record_path = root / "ownership" / (workspace_id + ".json")
+    if os.path.lexists(record_path):
+        if record_path.is_symlink() or not record_path.is_file():
+            raise RuntimeError("invalid gateway ownership record")
+        record = json.loads(record_path.read_text())
+        if (record.get("schema") not in {1, 2}
+                or record.get("workspace_id") != workspace_id
+                or record.get("owner") != "host-deploy-gateway"
+                or record.get("phase") not in {"prepared", "owned", "released"}):
+            raise RuntimeError("invalid gateway ownership record")
+        if record["phase"] != "owned":
+            return None
     workspace = load_workspace(path)
     if workspace["workspace_id"] != workspace_id:
         raise RuntimeError("gateway workspace identity mismatch")
