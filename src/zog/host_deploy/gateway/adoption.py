@@ -21,7 +21,7 @@ from botocore.exceptions import ClientError
 from ..provision import Cloud
 from ..runner import Host
 from ..workspace import save
-from .ledger import ensure_root, utc_now
+from .ledger import ensure_root, utc_now, prepared_handoff_conflict
 
 
 SCHEMA = 1
@@ -428,7 +428,13 @@ def _ownership_conflicts(root, request):
             and value.get("workspace_id") == request["workspace_id"]
         ):
             raise AdoptionConflict("workspace already has a different ownership claim")
+    try:
+        prepared_handoff_conflict(root, request["workspace_id"], request, instance_only=True)
+    except RuntimeError as exc:
+        raise AdoptionConflict(str(exc)) from None
     for path in sorted((root / "workspaces").glob("*/host.json")) if (root / "workspaces").exists() else []:
+        if not _HEX_32.fullmatch(path.parent.name):
+            continue
         try:
             host = json.loads(path.read_text())
         except (OSError, ValueError, TypeError):

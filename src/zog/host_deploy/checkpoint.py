@@ -1,4 +1,6 @@
 """Portable local state, validated before atomic publication. No AWS credentials files."""
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -224,9 +226,31 @@ def read_checkpoint(archive):
     return workspace, files
 
 
+def _publish_restore(staging, target):
+    """Linux atomic directory publication without replacing even an empty path.
+
+    A separate mkdir reservation cannot be proved ours after a hard exit.
+    RENAME_NOREPLACE eliminates that second publication boundary entirely.
+    No unsafe fallback on an unsupported filesystem/kernel.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        rename = libc.renameat2
+    except AttributeError:
+        raise RuntimeError('atomic no-replace checkpoint publication unavailable') from None
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                       ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(-100, os.fsencode(staging), -100, os.fsencode(target), 1) != 0:
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            raise ValueError('Restore requires a new destination directory')
+        raise OSError(error, os.strerror(error), str(target))
+
+
 def restore(archive, directory):
     target = Path(directory).absolute()
-    if target.exists():
+    if os.path.lexists(target):
         raise ValueError('Restore requires a new destination directory')
     workspace, files = read_checkpoint(archive)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -251,13 +275,9 @@ def restore(archive, directory):
         descriptor = os.open(staging, os.O_DIRECTORY)
         try: os.fsync(descriptor)
         finally: os.close(descriptor)
-        # Reserve the target without replacing any pre-existing destination.
-        target.mkdir(mode=0o700)
-        try:
-            os.replace(staging, target)
-        except BaseException:
-            target.rmdir()
-            raise
+        # Publish the complete directory atomically, with no empty reservation
+        # and no replacement of another writer's destination.
+        _publish_restore(staging, target)
         descriptor = os.open(target.parent, os.O_DIRECTORY)
         try: os.fsync(descriptor)
         finally: os.close(descriptor)

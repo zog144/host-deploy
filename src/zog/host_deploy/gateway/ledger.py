@@ -755,8 +755,19 @@ def _verify_restored_checkpoint(target, metadata):
     expected = metadata.get("files")
     if not isinstance(expected, dict):
         raise RuntimeError("handoff checkpoint file manifest is invalid")
+    target = Path(target)
+    if target.is_symlink() or not target.is_dir():
+        raise RuntimeError("unsafe restored workspace")
+    allowed_dirs = {parent.as_posix() for name in expected for parent in Path(name).parents
+                    if parent != Path(".")}
+    for path in target.rglob("*"):
+        relative = path.relative_to(target).as_posix()
+        if (path.is_symlink()
+                or (path.is_dir() and relative not in allowed_dirs)
+                or (not path.is_dir() and relative not in expected and relative != "gateway-owner.json")):
+            raise RuntimeError("unexpected state in restored handoff workspace")
     for name, digest in expected.items():
-        path = Path(target) / name
+        path = target / name
         if (
             not isinstance(name, str)
             or not isinstance(digest, str)
@@ -779,6 +790,28 @@ def _handoff_ownership_lock(root):
         yield root
 
 
+def prepared_handoff_conflict(root, workspace_id, binding, *, instance_only=False):
+    """A prepared claim is genuine custody intent even before publication."""
+    for owner_record in (Path(root) / "ownership").glob("*.json"):
+        if owner_record.stem == workspace_id or not _HEX_32.fullmatch(owner_record.stem):
+            continue
+        other_claim = json.loads(owner_record.read_text())
+        if (other_claim.get("schema") != 1 or other_claim.get("owner") != "host-deploy-gateway"
+                or other_claim.get("phase") != "prepared"):
+            continue
+        if "host_identity" not in other_claim:
+            # A legacy unpublished claim cannot be positively excluded
+            # without the archive bound to that operation.
+            other_target = Path(root) / "workspaces" / owner_record.stem / "host.json"
+            if not other_target.is_file():
+                raise RuntimeError("unresolved legacy prepared handoff; reconcile exact archive first")
+            continue
+        other = other_claim["host_identity"]
+        if other is not None and (other.get("instance_id") == binding.get("instance_id")
+                                  if instance_only else other == binding):
+            raise RuntimeError("host already claimed by another prepared gateway workspace")
+
+
 def claim_handoff(root, archive):
     with _handoff_ownership_lock(root) as locked_root:
         return _claim_handoff(locked_root, archive)
@@ -791,19 +824,33 @@ def _claim_handoff(root, archive):
     digest = _file_sha256(archive)
     ownership_path = root / "ownership" / (workspace_id + ".json")
     target = root / "workspaces" / workspace_id
+    # Retain the incoming canonical Host identity in the prepared claim,
+    # even when a crash precedes publication of the workspace directory.
+    _, files = checkpoint.read_checkpoint(archive)
+    host = json.loads(files["host.json"]) if "host.json" in files else None
+    binding = ({key: host.get(key) for key in ("instance_id", "account_id", "region")}
+               if host is not None else None)
     prepared = {
         "schema": 1,
         "workspace_id": workspace_id,
         "owner": "host-deploy-gateway",
         "checkpoint_sha256": digest,
+        "host_identity": binding,
         "phase": "prepared",
     }
+    existing = None
     if ownership_path.exists():
         existing = json.loads(ownership_path.read_text())
         comparable = dict(existing)
         comparable["phase"] = "prepared"
         comparable.pop("completed_at", None)
-        if comparable != prepared:
+        expected = dict(prepared)
+        if "host_identity" not in comparable:
+            # Legacy completed records remain byte-for-byte unchanged.
+            # A prepared legacy claim can acquire the binding only from
+            # its already bound, exact validated archive.
+            expected.pop("host_identity")
+        if comparable != expected:
             raise RuntimeError("workspace ownership is bound to another checkpoint")
         if existing["phase"] == "owned":
             # Retrying after a lost response must not compare a live workspace
@@ -816,19 +863,28 @@ def _claim_handoff(root, archive):
             raise RuntimeError("workspace ownership has already been released")
     # Check the incoming fully validated identity before publishing a new claim.
     # Same ownership lock as adoption, so concurrent claims cannot pass together.
-    _, files = checkpoint.read_checkpoint(archive)
-    if "host.json" in files:
-        host = json.loads(files["host.json"])
+    if host is not None:
+        prepared_handoff_conflict(root, workspace_id, binding)
         for other in (root / "workspaces").glob("*/host.json"):
-            if other.parent != target:
+            # A crash may leave checkpoint.restore's hidden .restore-* siblings.
+            # Only canonical workspace directories are published claims.
+            if other.parent != target and _HEX_32.fullmatch(other.parent.name):
                 other_host = json.loads(other.read_text())
                 if all(host.get(key) == other_host.get(key)
                        for key in ("instance_id", "account_id", "region")):
                     raise RuntimeError("host already claimed by another gateway workspace")
     if not ownership_path.exists():
+        if os.path.lexists(target):
+            raise RuntimeError("existing destination has no bound prepared handoff")
+        save(ownership_path, prepared)
+    elif existing is not None and "host_identity" not in existing:
         save(ownership_path, prepared)
 
-    if target.exists():
+    if os.path.lexists(target):
+        if target.is_symlink() or not (target / "workspace.json").is_file():
+            # An empty reservation from old code cannot be proven ours; do not
+            # remove, overwrite or treat it as successfully restored.
+            raise RuntimeError("incomplete or unverified handoff destination; preserve for fenced reconciliation")
         workspace = load_workspace(target)
         if workspace["workspace_id"] != workspace_id:
             raise RuntimeError("existing dispatcher workspace identity mismatch")

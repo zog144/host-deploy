@@ -117,7 +117,18 @@ the distinct missing-checkpoint adoption operation.
    completed exact-archive claim can be re-read without rolling back a
    workspace that has subsequently gained new records. Restore preserves
    archived JSON bytes verbatim, so a claim interrupted after restore can
-   resume against the original file hashes even for noncanonical JSON. Different checkpoint,
+   resume against the original file hashes even for noncanonical JSON.
+   Linux atomic no-replace directory publication eliminates the former empty
+   destination reservation window. Hidden uncommitted restore staging is not
+   a competing canonical workspace; the durable prepared claim instead
+   retains its exact Host identity and excludes competing handoff/adoption.
+   Retry the exact archive after interruption before or after publication
+   under the same ownership lock. Do not remove
+   hidden staging merely to retry. An independently existing destination,
+   including an unproven empty directory left by obsolete code, is refused;
+   retain it for explicitly fenced reconciliation rather than deleting it.
+   Filesystems without atomic no-replace support are refused, not silently
+   downgraded. Different checkpoint,
    competing Host claim or released ownership is refused. A previous
    **gateway's** entire request ledger is not a direct workspace checkpoint:
    preserve that gateway's full state under separate writer exclusion, not

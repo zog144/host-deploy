@@ -242,6 +242,101 @@ submit(*sys.argv[1:], transport_factory=Transport)
         self.assertTrue(claimed['owned'])
         self.assertEqual((Path(claimed['workspace']) / 'host.json').read_bytes(), raw)
 
+    def test_claim_hard_exit_before_and_after_atomic_publication(self):
+        # The before-publication and after-publication boundaries both use
+        # real os._exit, bypassing cleanup. The old gap between reserving an
+        # empty target and replacing it is removed by RENAME_NOREPLACE.
+        src = str(Path(operator.__file__).resolve().parents[3])
+        code = """
+import os, sys
+from pathlib import Path
+from zog.host_deploy import checkpoint
+from zog.host_deploy.gateway.ledger import claim_handoff
+real = checkpoint._publish_restore
+def stop(staging, target):
+    assert (staging / 'host.json').is_file()
+    assert not target.exists()
+    if sys.argv[3] == 'before':
+        os._exit(77)
+    real(staging, target)
+    assert (target / 'host.json').is_file()
+    os._exit(78)
+checkpoint._publish_restore = stop
+claim_handoff(sys.argv[1], sys.argv[2])
+"""
+        for boundary, exitcode in [('before', 77), ('after', 78)]:
+            with self.subTest(boundary=boundary):
+                source = self.base / ('source-' + boundary)
+                workspace = initialize(source, boundary, None, self.host['region'])
+                wid = workspace['workspace_id']
+                host = {**self.host, 'workspace_id': wid, 'instance_id': 'i-' + boundary}
+                raw = json.dumps(host, separators=(',', ':')).encode()
+                (source / 'host.json').write_bytes(raw)
+                save(source / 'launch.json', {'instance_id': host['instance_id'],
+                                               'account_id': host['account_id']})
+                archive = self.base / (boundary + '.zip')
+                checkpoint.export(source, archive, handoff=True)
+                child = subprocess.run([sys.executable, '-c', code, str(self.root),
+                                        str(archive), boundary], env={**os.environ, 'PYTHONPATH': src})
+                self.assertEqual(child.returncode, exitcode)
+                self.assertTrue((source / 'retired.json').is_file())
+                target = self.root / 'workspaces' / wid
+                owner = self.root / 'ownership' / (wid + '.json')
+                self.assertEqual(json.loads(owner.read_text())['phase'], 'prepared')
+                if boundary == 'before':
+                    self.assertFalse(target.exists())
+                    self.assertTrue(any(p.read_bytes() == raw for p in
+                                        (self.root / 'workspaces').glob('.restore-*/host.json')))
+                    # Unpublished staging is not an owner, but the durable
+                    # prepared claim still reserves that exact Host identity.
+                    competing = self.base / 'competing-before'
+                    other = initialize(competing, 'competing-before', None, host['region'])
+                    save(competing / 'host.json', {**host, 'workspace_id': other['workspace_id']})
+                    save(competing / 'launch.json', {'instance_id': host['instance_id'],
+                                                     'account_id': host['account_id']})
+                    other_archive = self.base / 'competing-before.zip'
+                    checkpoint.export(competing, other_archive, handoff=True)
+                    with self.assertRaisesRegex(RuntimeError, 'another prepared gateway workspace'):
+                        claim_handoff(self.root, other_archive)
+                    if importlib.util.find_spec('boto3'):
+                        from zog.host_deploy.gateway.adoption import _ownership_conflicts, AdoptionConflict
+                        with self.assertRaisesRegex(AdoptionConflict, 'another prepared gateway workspace'):
+                            _ownership_conflicts(self.root, {**host,
+                                'workspace_id': other['workspace_id'], 'operation_id': 'f' * 32})
+                else:
+                    self.assertEqual((target / 'host.json').read_bytes(), raw)
+                claimed = claim_handoff(self.root, archive)
+                self.assertTrue(claimed['owned'])
+                _, files = checkpoint.read_checkpoint(archive)
+                for name, data in files.items():
+                    self.assertEqual((target / name).read_bytes(), data)
+                self.assertEqual(claim_handoff(self.root, archive), claimed)
+                self.assertTrue((source / 'retired.json').is_file())
+
+    def test_atomic_restore_refuses_competing_empty_destination(self):
+        source = self.base / 'empty-source'
+        ws = initialize(source, 'empty', None, self.host['region'])
+        host = {**self.host, 'workspace_id': ws['workspace_id'], 'instance_id': 'i-empty'}
+        save(source / 'host.json', host)
+        save(source / 'launch.json', {'instance_id': host['instance_id'], 'account_id': host['account_id']})
+        archive = self.base / 'empty.zip'
+        checkpoint.export(source, archive, handoff=True)
+        target = self.root / 'workspaces' / ws['workspace_id']
+        real = checkpoint._publish_restore
+        def competing(staging, destination):
+            # An independent existing empty path is not our reservation.
+            destination.mkdir(mode=0o700)
+            return real(staging, destination)
+        with patch.object(checkpoint, '_publish_restore', side_effect=competing):
+            with self.assertRaisesRegex(ValueError, 'new destination'):
+                claim_handoff(self.root, archive)
+        self.assertTrue(target.is_dir())
+        self.assertEqual(list(target.iterdir()), [])
+        with self.assertRaisesRegex(RuntimeError, 'unverified handoff destination'):
+            claim_handoff(self.root, archive)
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertTrue((source / 'retired.json').is_file())
+
     def test_rejects_second_workspace_for_same_registered_instance(self):
         other = self.base / 'competing'
         workspace = initialize(other, 'competing', None, self.host['region'])
