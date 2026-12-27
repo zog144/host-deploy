@@ -334,9 +334,11 @@ from pathlib import Path
 from zog.host_deploy.gateway import ledger
 real = ledger.save
 def stop(path, value):
-    real(path, value)
-    if Path(path).name == 'gateway-owner.json':
+    if Path(path).parent.name == 'ownership' and value.get('phase') == 'owned':
+        # The marker is already published and its parent fsynced.
+        assert (Path(sys.argv[1]) / 'workspaces' / value['workspace_id'] / 'gateway-owner.json').is_file()
         os._exit(79)
+    real(path, value)
 ledger.save = stop
 ledger.claim_handoff(sys.argv[1], sys.argv[2])
 """
@@ -375,6 +377,50 @@ ledger.claim_handoff(sys.argv[1], sys.argv[2])
         self.assertIn(wid, operator.workspaces(self.root)['workspaces'])
         self.assertEqual(operator.workspace_status(self.root, wid)['jobs'], ['retained'])
         self.assertEqual(claim_handoff(self.root, archive), claimed)
+
+    def test_hard_exit_before_marker_rename_preserves_exact_archive(self):
+        # Even a crash inside save(), immediately before its atomic rename,
+        # must not leave an unexpected temporary file in the restored tree.
+        source = self.base / 'source-marker-stage'
+        ws = initialize(source, 'marker-stage', None, self.host['region'])
+        wid = ws['workspace_id']
+        host = {**self.host, 'workspace_id': wid, 'instance_id': 'i-marker-stage'}
+        save(source / 'host.json', host)
+        save(source / 'launch.json', {'instance_id': host['instance_id'],
+                                     'account_id': host['account_id']})
+        archive = self.base / 'marker-stage.zip'
+        checkpoint.export(source, archive, handoff=True)
+        src = str(Path(operator.__file__).resolve().parents[3])
+        code = """
+import os, sys
+from pathlib import Path
+from zog.host_deploy.gateway.ledger import claim_handoff
+real = os.replace
+def stop(source, target):
+    if Path(target).name == 'gateway-owner.json':
+        assert Path(source).is_file()
+        os._exit(80)
+    return real(source, target)
+os.replace = stop
+claim_handoff(sys.argv[1], sys.argv[2])
+"""
+        child = subprocess.run([sys.executable, '-c', code, str(self.root), str(archive)],
+                               env={**os.environ, 'PYTHONPATH': src})
+        self.assertEqual(child.returncode, 80)
+        target = self.root / 'workspaces' / wid
+        owner = self.root / 'ownership' / (wid + '.json')
+        self.assertEqual(json.loads(owner.read_text())['phase'], 'prepared')
+        expected = checkpoint.read_checkpoint(archive)[1]
+        self.assertEqual({p.relative_to(target).as_posix(): p.read_bytes()
+                          for p in target.rglob('*') if p.is_file()}, expected)
+        self.assertTrue(any((self.root / 'workspaces').glob('.handoff-marker-*/.gateway-owner.json-*')))
+        self.assertNotIn(wid, operator.workspaces(self.root)['workspaces'])
+        with self.assertRaisesRegex(RuntimeError, 'not owned'):
+            operator.workspace_status(self.root, wid)
+        self.assertTrue(claim_handoff(self.root, archive)['owned'])
+        self.assertTrue((source / 'retired.json').exists())
+        for name, data in expected.items():
+            self.assertEqual((target / name).read_bytes(), data)
 
     def test_atomic_restore_refuses_competing_empty_destination(self):
         source = self.base / 'empty-source'

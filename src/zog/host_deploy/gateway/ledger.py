@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import uuid
 import zipfile
 
@@ -768,6 +769,16 @@ def _file_sha256(path):
     return result.hexdigest()
 
 
+def _publish_handoff_marker(target, marker):
+    # Keep all uncommitted marker bytes out of the exact restored workspace.
+    # A hard exit during save() or before the no-replace rename may leave only
+    # hidden sibling staging, never a new file in the validated target tree.
+    with tempfile.TemporaryDirectory(prefix=".handoff-marker-", dir=target.parent) as staging:
+        source = Path(staging) / "gateway-owner.json"
+        save(source, marker)
+        checkpoint._publish_restore(source, _owner_path(target))
+
+
 def _verify_restored_checkpoint(target, metadata):
     expected = metadata.get("files")
     if not isinstance(expected, dict):
@@ -920,8 +931,15 @@ def _claim_handoff(root, archive):
         if json.loads(_owner_path(target).read_text()) != marker:
             raise RuntimeError("existing dispatcher ownership marker mismatch")
     else:
-        save(_owner_path(target), marker)
+        _publish_handoff_marker(target, marker)
 
+    # Make the marker publication durable before the final ownership record,
+    # including a retry interrupted immediately after the marker rename.
+    descriptor = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
     completed = dict(prepared)
     completed["phase"] = "owned"
     completed["completed_at"] = utc_now()

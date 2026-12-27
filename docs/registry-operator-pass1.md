@@ -128,6 +128,10 @@ the distinct missing-checkpoint adoption operation.
    `owned`. While that record is `prepared`, registry listing omits the
    workspace and status/enable/command operations refuse without creating
    a workspace lock or changing the restored bytes; retry the exact archive.
+   The ownership marker itself stages in a hidden sibling outside the restored
+   tree and is atomically published without replacing another marker.
+   A hard exit during marker staging likewise leaves the validated tree
+   unchanged; marker publication is fsynced before final ownership.
    Do not remove
    hidden staging merely to retry. An independently existing destination,
    including an unproven empty directory left by obsolete code, is refused;
