@@ -21,7 +21,7 @@ from botocore.exceptions import ClientError
 from ..provision import Cloud
 from ..runner import Host
 from ..workspace import save
-from .ledger import ensure_root, utc_now, prepared_handoff_conflict
+from .ledger import ensure_root, utc_now, prepared_handoff_conflict, refuse_ssh_custody
 
 
 SCHEMA = 1
@@ -417,8 +417,16 @@ def load_adoption(root, operation_id):
     return json.loads(path.read_text())
 
 
+def _refuse_ssh_custody(root, request):
+    try:
+        refuse_ssh_custody(root, request["workspace_id"])
+    except RuntimeError as exc:
+        raise AdoptionConflict(str(exc)) from None
+
+
 def _ownership_conflicts(root, request):
     root = ensure_root(root)
+    _refuse_ssh_custody(root, request)
     target_workspace = root / "workspaces" / request["workspace_id"]
     target_ownership = root / "ownership" / (request["workspace_id"] + ".json")
     if target_ownership.exists():
@@ -468,6 +476,8 @@ def _prepare(root, request, *, at=None, cloud_factory=Cloud):
         record = json.loads(path.read_text())
         if record.get("request_sha256") != digest or record.get("request") != request:
             raise AdoptionConflict("adoption operation identity belongs to different input")
+        # Recheck the reservation before resuming any remote marker attempt.
+        _refuse_ssh_custody(root, request)
         return record
 
     _ownership_conflicts(root, request)

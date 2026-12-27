@@ -26,7 +26,7 @@ def intent(workspace_id, request_id, host, script, seconds):
     if type(seconds) is not int or not 1 <= seconds <= MAX_SECONDS:
         raise ValueError('invalid command execution timeout')
     return {'workspace_id': identity(workspace_id), 'request_id': identity(request_id),
-            'host': host, 'transport': 'ssm', 'script': script, 'seconds': seconds}
+            'host': host, 'transport': ('ssh' if host.get('transport') == 'ssh' else 'ssm'), 'script': script, 'seconds': seconds}
 
 
 def digest(value):
@@ -47,8 +47,14 @@ def validate_command(record, workspace_id, host, request_id):
     phase = record['phase']
     if phase not in {'prepared', 'submitting', 'submission_uncertain', 'submitted'}:
         raise ValueError('invalid operator command phase')
+    ssh = value['transport'] == 'ssh'
+    if ssh:
+        from .ssh_transport import command_id, validate_host
+        validate_host(host)
     if phase == 'submitted':
         command_identity(record['command_id'])
+        if ssh and record['command_id'] != command_id(workspace_id, request_id):
+            raise ValueError('SSH retained command identity differs')
         if not record['submitted_at']:
             raise ValueError('missing submission timestamp')
     elif record['command_id'] is not None or record['submitted_at'] is not None:
@@ -56,17 +62,42 @@ def validate_command(record, workspace_id, host, request_id):
     if (phase == 'prepared') != (record['attempted_at'] is None):
         raise ValueError('invalid submission attempt timestamp')
     if phase != 'submitted' and (record['observation'] is not None
-                                 or record['last_observation_state'] is not None):
+            or (record['last_observation_state'] is not None
+                and not (ssh and phase == 'submission_uncertain'
+                         and record['last_observation_state'] in {'not_visible', 'observation_error'}))):
         raise ValueError('observation without submitted command')
     if record['last_observation_state'] not in {None, 'observed', 'not_visible', 'observation_error'}:
         raise ValueError('invalid observation state')
     if record['observation'] is not None:
-        if observation(record['observation'], record['command_id'], host) != record['observation']:
+        if observation(record['observation'], record['command_id'], host, value) != record['observation']:
             raise ValueError('invalid retained invocation')
     return record
 
 
-def observation(value, command_id, host):
+def observation(value, command_id, host, command_intent=None):
+    if host.get('transport') == 'ssh':
+        from .ssh_transport import payload
+        if (command_intent is None or not isinstance(value, dict)
+                or value.get('CommandId') != command_id
+                or value.get('TargetId') != host['target_id']
+                or value.get('IntentSha256') != digest(payload(command_intent))
+                or value.get('Status') not in {'Pending', 'InProgress', 'Unknown', 'Interrupted',
+                                              'Success', 'Failed', 'TimedOut'}):
+            raise ValueError('SSH invocation identity, intent or status differs')
+        base = {'CommandId', 'TargetId', 'IntentSha256', 'Status'}
+        terminal = {'ResponseCode', 'StandardOutputContent', 'StandardErrorContent', 'StatusDetails'}
+        if set(value) != (base | terminal if value['Status'] in {'Success', 'Failed', 'TimedOut'} else base):
+            raise ValueError('SSH invocation fields differ')
+        if 'ResponseCode' in value:
+            code = value['ResponseCode']
+            if (type(code) is not int or (value['Status'] == 'Success' and code != 0)
+                    or (value['Status'] == 'Failed' and code == 0)
+                    or (value['Status'] == 'TimedOut' and code != 124)):
+                raise ValueError('invalid SSH invocation response code')
+            for key in terminal - {'ResponseCode'}:
+                if not isinstance(value[key], str) or len(value[key].encode()) > 128 * 1024:
+                    raise ValueError('invalid or oversized SSH invocation output')
+        return value
     if (not isinstance(value, dict) or value.get('CommandId') != command_id
             or value.get('InstanceId') != host['instance_id']
             or not isinstance(value.get('Status'), str)):
