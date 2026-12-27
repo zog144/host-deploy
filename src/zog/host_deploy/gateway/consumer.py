@@ -419,8 +419,12 @@ def main(argv=None):
 
     commands.add_parser("reconcile")
 
+    from .operator_commands import add_commands, dispatch_cli
+    add_commands(commands)
     arguments = parser.parse_args(argv)
     state_directory = Path(arguments.state_directory)
+    if dispatch_cli(arguments, state_directory):
+        return
 
     if arguments.command in {"run", "queue-status"}:
         primary = _required(arguments.queue_target, "primary queue target")

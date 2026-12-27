@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import uuid
 import zipfile
 
@@ -225,6 +226,23 @@ def owned_workspace(root, workspace_id):
         "owner": "host-deploy-gateway",
     }:
         raise RuntimeError("invalid gateway workspace ownership marker")
+    # Handoff publishes the workspace marker before the final ownership
+    # record. During that crash-recovery window the marker is not authority.
+    # Check before callers can acquire (and thereby create) workspace.lock.
+    # Historical marker-only gateway workspaces retain their legacy behavior;
+    # a retained ownership record, when present, is authoritative.
+    record_path = root / "ownership" / (workspace_id + ".json")
+    if os.path.lexists(record_path):
+        if record_path.is_symlink() or not record_path.is_file():
+            raise RuntimeError("invalid gateway ownership record")
+        record = json.loads(record_path.read_text())
+        if (record.get("schema") not in {1, 2}
+                or record.get("workspace_id") != workspace_id
+                or record.get("owner") != "host-deploy-gateway"
+                or record.get("phase") not in {"prepared", "owned", "released"}):
+            raise RuntimeError("invalid gateway ownership record")
+        if record["phase"] != "owned":
+            return None
     workspace = load_workspace(path)
     if workspace["workspace_id"] != workspace_id:
         raise RuntimeError("gateway workspace identity mismatch")
@@ -751,12 +769,33 @@ def _file_sha256(path):
     return result.hexdigest()
 
 
+def _publish_handoff_marker(target, marker):
+    # Keep all uncommitted marker bytes out of the exact restored workspace.
+    # A hard exit during save() or before the no-replace rename may leave only
+    # hidden sibling staging, never a new file in the validated target tree.
+    with tempfile.TemporaryDirectory(prefix=".handoff-marker-", dir=target.parent) as staging:
+        source = Path(staging) / "gateway-owner.json"
+        save(source, marker)
+        checkpoint._publish_restore(source, _owner_path(target))
+
+
 def _verify_restored_checkpoint(target, metadata):
     expected = metadata.get("files")
     if not isinstance(expected, dict):
         raise RuntimeError("handoff checkpoint file manifest is invalid")
+    target = Path(target)
+    if target.is_symlink() or not target.is_dir():
+        raise RuntimeError("unsafe restored workspace")
+    allowed_dirs = {parent.as_posix() for name in expected for parent in Path(name).parents
+                    if parent != Path(".")}
+    for path in target.rglob("*"):
+        relative = path.relative_to(target).as_posix()
+        if (path.is_symlink()
+                or (path.is_dir() and relative not in allowed_dirs)
+                or (not path.is_dir() and relative not in expected and relative != "gateway-owner.json")):
+            raise RuntimeError("unexpected state in restored handoff workspace")
     for name, digest in expected.items():
-        path = Path(target) / name
+        path = target / name
         if (
             not isinstance(name, str)
             or not isinstance(digest, str)
@@ -768,31 +807,112 @@ def _verify_restored_checkpoint(target, metadata):
             raise RuntimeError("restored workspace differs from bound handoff checkpoint")
 
 
+@contextmanager
+def _handoff_ownership_lock(root):
+    # Same exclusion as gateway adoption; prevents competing ownership changes.
+    root = ensure_root(root)
+    directory = root / "ownership"
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "adoption.lock").open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield root
+
+
+def prepared_handoff_conflict(root, workspace_id, binding, *, instance_only=False):
+    """A prepared claim is genuine custody intent even before publication."""
+    for owner_record in (Path(root) / "ownership").glob("*.json"):
+        if owner_record.stem == workspace_id or not _HEX_32.fullmatch(owner_record.stem):
+            continue
+        other_claim = json.loads(owner_record.read_text())
+        if (other_claim.get("schema") != 1 or other_claim.get("owner") != "host-deploy-gateway"
+                or other_claim.get("phase") != "prepared"):
+            continue
+        if "host_identity" not in other_claim:
+            # A legacy unpublished claim cannot be positively excluded
+            # without the archive bound to that operation.
+            other_target = Path(root) / "workspaces" / owner_record.stem / "host.json"
+            if not other_target.is_file():
+                raise RuntimeError("unresolved legacy prepared handoff; reconcile exact archive first")
+            continue
+        other = other_claim["host_identity"]
+        if other is not None and (other.get("instance_id") == binding.get("instance_id")
+                                  if instance_only else other == binding):
+            raise RuntimeError("host already claimed by another prepared gateway workspace")
+
+
 def claim_handoff(root, archive):
+    with _handoff_ownership_lock(root) as locked_root:
+        return _claim_handoff(locked_root, archive)
+
+
+def _claim_handoff(root, archive):
     root = ensure_root(root)
     archive = Path(archive).resolve()
     metadata, workspace_id = _checkpoint_handoff_metadata(archive)
     digest = _file_sha256(archive)
     ownership_path = root / "ownership" / (workspace_id + ".json")
     target = root / "workspaces" / workspace_id
+    # Retain the incoming canonical Host identity in the prepared claim,
+    # even when a crash precedes publication of the workspace directory.
+    _, files = checkpoint.read_checkpoint(archive)
+    host = json.loads(files["host.json"]) if "host.json" in files else None
+    binding = ({key: host.get(key) for key in ("instance_id", "account_id", "region")}
+               if host is not None else None)
     prepared = {
         "schema": 1,
         "workspace_id": workspace_id,
         "owner": "host-deploy-gateway",
         "checkpoint_sha256": digest,
+        "host_identity": binding,
         "phase": "prepared",
     }
+    existing = None
     if ownership_path.exists():
         existing = json.loads(ownership_path.read_text())
         comparable = dict(existing)
         comparable["phase"] = "prepared"
         comparable.pop("completed_at", None)
-        if comparable != prepared:
+        expected = dict(prepared)
+        if "host_identity" not in comparable:
+            # Legacy completed records remain byte-for-byte unchanged.
+            # A prepared legacy claim can acquire the binding only from
+            # its already bound, exact validated archive.
+            expected.pop("host_identity")
+        if comparable != expected:
             raise RuntimeError("workspace ownership is bound to another checkpoint")
-    else:
+        if existing["phase"] == "owned":
+            # Retrying after a lost response must not compare a live workspace
+            # (now possibly containing further records) to its initial snapshot.
+            if owned_workspace(root, workspace_id) != target or (target / "retired.json").exists():
+                raise RuntimeError("completed handoff is no longer in active custody")
+            return {"workspace_id": workspace_id, "workspace": str(target),
+                    "checkpoint_sha256": digest, "owned": True}
+        if existing["phase"] != "prepared":
+            raise RuntimeError("workspace ownership has already been released")
+    # Check the incoming fully validated identity before publishing a new claim.
+    # Same ownership lock as adoption, so concurrent claims cannot pass together.
+    if host is not None:
+        prepared_handoff_conflict(root, workspace_id, binding)
+        for other in (root / "workspaces").glob("*/host.json"):
+            # A crash may leave checkpoint.restore's hidden .restore-* siblings.
+            # Only canonical workspace directories are published claims.
+            if other.parent != target and _HEX_32.fullmatch(other.parent.name):
+                other_host = json.loads(other.read_text())
+                if all(host.get(key) == other_host.get(key)
+                       for key in ("instance_id", "account_id", "region")):
+                    raise RuntimeError("host already claimed by another gateway workspace")
+    if not ownership_path.exists():
+        if os.path.lexists(target):
+            raise RuntimeError("existing destination has no bound prepared handoff")
+        save(ownership_path, prepared)
+    elif existing is not None and "host_identity" not in existing:
         save(ownership_path, prepared)
 
-    if target.exists():
+    if os.path.lexists(target):
+        if target.is_symlink() or not (target / "workspace.json").is_file():
+            # An empty reservation from old code cannot be proven ours; do not
+            # remove, overwrite or treat it as successfully restored.
+            raise RuntimeError("incomplete or unverified handoff destination; preserve for fenced reconciliation")
         workspace = load_workspace(target)
         if workspace["workspace_id"] != workspace_id:
             raise RuntimeError("existing dispatcher workspace identity mismatch")
@@ -811,8 +931,15 @@ def claim_handoff(root, archive):
         if json.loads(_owner_path(target).read_text()) != marker:
             raise RuntimeError("existing dispatcher ownership marker mismatch")
     else:
-        save(_owner_path(target), marker)
+        _publish_handoff_marker(target, marker)
 
+    # Make the marker publication durable before the final ownership record,
+    # including a retry interrupted immediately after the marker rename.
+    descriptor = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
     completed = dict(prepared)
     completed["phase"] = "owned"
     completed["completed_at"] = utc_now()
@@ -826,6 +953,11 @@ def claim_handoff(root, archive):
 
 
 def release_handoff(root, workspace_id, output):
+    with _handoff_ownership_lock(root) as locked_root:
+        return _release_handoff(locked_root, workspace_id, output)
+
+
+def _release_handoff(root, workspace_id, output):
     root = ensure_root(root)
     workspace = owned_workspace(root, workspace_id)
     if workspace is None:

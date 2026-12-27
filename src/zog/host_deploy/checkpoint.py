@@ -1,4 +1,6 @@
 """Portable local state, validated before atomic publication. No AWS credentials files."""
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -10,6 +12,7 @@ import uuid
 import zipfile
 
 from .workspace import load, locked, save
+from .command_records import validate_command, validate_run
 
 MAXIMUM_BYTES = 16 * 1024 * 1024
 
@@ -22,7 +25,8 @@ def allowed(name):
         'adoption.json',
         'storage.json',
         'host-discover-install.json',
-    } or bool(re.fullmatch(r'(jobs|reboots|image-build-lanes)/[A-Za-z0-9_-]{1,80}\.json', name))
+    } or bool(re.fullmatch(r'(jobs|reboots|image-build-lanes)/[A-Za-z0-9_-]{1,80}\.json', name)) or bool(
+        re.fullmatch(r'(commands|runs)/[0-9a-f]{32}\.json', name))
 
 
 def validate(files):
@@ -97,6 +101,14 @@ def validate(files):
         if 'token' in discovery:
             raise ValueError('Enrollment credentials do not belong in checkpoints')
     for name, job in values.items():
+        if name.startswith(('commands/', 'runs/')):
+            if not host:
+                raise ValueError('checkpoint command or run has no host')
+            if name.startswith('commands/'):
+                validate_command(job, workspace['workspace_id'], host, Path(name).stem)
+            else:
+                validate_run(job, host, Path(name).stem)
+            continue
         if name.startswith('image-build-lanes/'):
             from .image_build_lanes import validate as validate_lane
             lane = job.get('lane')
@@ -127,13 +139,34 @@ def validate(files):
     return workspace
 
 
-def export(directory, output, handoff=False):
+def export(directory, output, handoff=False, *, run_manifests=()):
     output = Path(output).absolute()
     with locked(directory, allow_retired=True) as root:
         # A retired workspace may export the same frozen state again after a lost reply.
         load(root)
+        # Legacy runner manifests live outside the workspace. The operator
+        # supplies the final, fenced manifest explicitly; never guess command IDs.
+        if run_manifests:
+            if (root/'runs').is_symlink():
+                raise ValueError('unsafe legacy run directory')
+            host = json.loads((root/'host.json').read_text())
+            for source in run_manifests:
+                source = Path(source)
+                if source.is_symlink() or not source.is_file() or source.stat().st_size > MAXIMUM_BYTES:
+                    raise ValueError('unsafe legacy run manifest')
+                value = json.loads(source.read_bytes())
+                run_id = value['run_id']
+                validate_run(value, host, run_id)
+                destination = root/'runs'/(run_id+'.json')
+                if destination.exists() or destination.is_symlink():
+                    if destination.is_symlink() or json.loads(destination.read_text()) != value:
+                        raise ValueError('legacy run manifest conflicts with retained run')
+                elif (root/'retired.json').exists():
+                    raise ValueError('cannot add a run to a retired workspace')
+                else:
+                    save(destination, value)
         paths = [p for p in root.glob('*.json') if allowed(p.name)]
-        for folder in ['jobs','reboots','image-build-lanes']:
+        for folder in ['jobs','reboots','image-build-lanes','commands','runs']:
             if (root/folder).is_symlink():
                 raise ValueError('Unsafe checkpoint input')
             paths += list((root/folder).glob('*.json'))
@@ -173,10 +206,7 @@ def export(directory, output, handoff=False):
         return {'checkpoint': str(output), 'workspace_id': workspace['workspace_id'], 'retired': (root/'retired.json').exists()}
 
 
-def restore(archive, directory):
-    target = Path(directory).absolute()
-    if target.exists():
-        raise ValueError('Restore requires a new destination directory')
+def read_checkpoint(archive):
     with zipfile.ZipFile(archive) as source:
         entries = source.infolist()
         names = [item.filename for item in entries]
@@ -193,21 +223,61 @@ def restore(archive, directory):
     workspace = validate(files)
     if metadata['workspace_id'] != workspace['workspace_id']:
         raise ValueError('Checkpoint identity mismatch')
+    return workspace, files
+
+
+def _publish_restore(staging, target):
+    """Linux atomic directory publication without replacing even an empty path.
+
+    A separate mkdir reservation cannot be proved ours after a hard exit.
+    RENAME_NOREPLACE eliminates that second publication boundary entirely.
+    No unsafe fallback on an unsupported filesystem/kernel.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        rename = libc.renameat2
+    except AttributeError:
+        raise RuntimeError('atomic no-replace checkpoint publication unavailable') from None
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                       ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(-100, os.fsencode(staging), -100, os.fsencode(target), 1) != 0:
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            raise ValueError('Restore requires a new destination directory')
+        raise OSError(error, os.strerror(error), str(target))
+
+
+def restore(archive, directory):
+    target = Path(directory).absolute()
+    if os.path.lexists(target):
+        raise ValueError('Restore requires a new destination directory')
+    workspace, files = read_checkpoint(archive)
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix='.restore-', dir=target.parent))
     try:
         for name, data in files.items():
-            save(staging/name, json.loads(data))
+            # read_checkpoint already validated all content and checksums.
+            # Preserve the exact archived bytes: a resumed gateway claim
+            # checks the manifest's hashes, not reserialized JSON equivalence.
+            path = staging/name
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            descriptor = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
         descriptor = os.open(staging, os.O_DIRECTORY)
         try: os.fsync(descriptor)
         finally: os.close(descriptor)
-        # Reserve the target without replacing any pre-existing destination.
-        target.mkdir(mode=0o700)
-        try:
-            os.replace(staging, target)
-        except BaseException:
-            target.rmdir()
-            raise
+        # Publish the complete directory atomically, with no empty reservation
+        # and no replacement of another writer's destination.
+        _publish_restore(staging, target)
         descriptor = os.open(target.parent, os.O_DIRECTORY)
         try: os.fsync(descriptor)
         finally: os.close(descriptor)

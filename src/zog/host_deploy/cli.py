@@ -62,6 +62,7 @@ def main():
         if name == 'checkpoint-export':
             command.add_argument('--output', required=True)
             command.add_argument('--handoff', action='store_true', help='Retire this workspace before publishing the checkpoint')
+            command.add_argument('--run-manifest', action='append', default=[], help='Retain an explicitly identified legacy runner manifest (repeatable)')
         if name == 'checkpoint-restore':
             command.add_argument('--archive', required=True)
         if name == 'provision':
@@ -177,7 +178,7 @@ def main():
             result = reboots.collect(arguments.workspace, arguments.name, arguments.output, arguments.transfer)
     elif arguments.command.startswith('checkpoint-'):
         from . import checkpoint
-        result = checkpoint.export(arguments.workspace, arguments.output, arguments.handoff) if arguments.command == 'checkpoint-export' else checkpoint.restore(arguments.archive, arguments.workspace)
+        result = checkpoint.export(arguments.workspace, arguments.output, arguments.handoff, run_manifests=arguments.run_manifest) if arguments.command == 'checkpoint-export' else checkpoint.restore(arguments.archive, arguments.workspace)
     elif arguments.command.startswith('job-'):
         from . import jobs
         if arguments.command == 'job-publish':
