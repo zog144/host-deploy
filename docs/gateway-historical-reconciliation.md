@@ -60,7 +60,9 @@ host-deploy-gateway --state-directory "$STATE" historical-retire "$REQUEST_ID" \
 
 This acquires the existing dispatcher and request locks. It rechecks the
 reviewed evidence, then publishes one fsync-backed receipt in
-`retired-requests/<request-id>.json`. All original request and execution
+`retired-requests/<request-id>.json`. Historical separate send-once intent, original CommandId and graphical
+stage reservations associated with the request are also inspected and retained.
+All original request and execution
 evidence remains in `requests/<request-id>/`; only an empty coordination lock
 may be created if absent. No original bytes or identifiers are rewritten. The
 receipt is an exclusion and identity tombstone, not new execution authority.

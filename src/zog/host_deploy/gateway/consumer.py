@@ -144,7 +144,7 @@ class GatewayConsumer:
                 raise RuntimeError(
                     "reviewed generic catalogue changed: supervisor authorization revoked"
                 )
-        for request_id in active_request_ids(self.state_directory):
+        for request_id in active_request_ids(self.state_directory, strict=True):
             state = load_request(self.state_directory, request_id)
             if (state["request"]["operation"] != "build.submit"
                     or state["states"]["admission"] != "admitted"):

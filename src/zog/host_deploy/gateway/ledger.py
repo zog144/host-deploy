@@ -308,9 +308,9 @@ def reconcile_request(root, request_id, *, at=None):
             return state
 
 
-def active_request_ids(root):
+def active_request_ids(root, *, strict=False):
     """Verify dispositions before excluding any historical request."""
-    return [rid for rid in request_ids(root) if verified_retirement(root, rid) is None]
+    return [rid for rid in request_ids(root, strict=strict) if verified_retirement(root, rid) is None]
 
 
 def reconcile_all(root, *, at=None):

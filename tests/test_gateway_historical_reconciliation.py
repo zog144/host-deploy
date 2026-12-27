@@ -206,3 +206,137 @@ def test_exclusive_dispatcher_and_installed_cli(tmp_path):
     receipt = json.loads(subprocess.check_output(args, text=True))
     assert receipt["request_id"] == RID
     assert json.loads(subprocess.check_output(command + ["reconcile"], text=True)) == {"requests": 0}
+
+
+def test_historical_send_intent_outside_request_tree_is_not_unstarted(tmp_path):
+    _, _ = store_state(tmp_path, request())
+    operation = "a" * 32
+    path = tmp_path / "generic-operation-send-intents" / (RID + "--" + operation + ".json")
+    save(path, {"schema": "host-deploy-generic-operation-send-once-v1", "request_id": RID})
+    row = historical.inspect(tmp_path)[0]
+    assert row["classification"] == "uncertain"
+    assert any(item["path"] == "gateway/generic-operation-send-intents/" + path.name
+               for item in row["evidence"])
+    with pytest.raises(ValueError, match="uncertain"):
+        retire(tmp_path)
+    assert path.exists()
+
+
+def test_actual_startup_skips_retired_without_queue_or_execution(tmp_path, monkeypatch):
+    store_state(tmp_path, request())
+    receipt = retire(tmp_path)
+    # New service instance reaches its poll boundary after startup recovery.
+    obj = object.__new__(consumer.GatewayConsumer)
+    obj.state_directory = tmp_path
+    seen = []
+    class StopPoll(Exception):
+        pass
+    def poll():
+        seen.append("poll")
+        raise StopPoll
+    monkeypatch.setattr(obj, "poll_once", poll)
+    with pytest.raises(StopPoll):
+        obj.run()
+    assert seen == ["poll"]
+    assert historical.verified_retirement(tmp_path, RID) == receipt
+
+
+@pytest.mark.parametrize("after_publication", [False, True])
+def test_process_disappearance_at_retirement_publication(tmp_path, after_publication):
+    directory, _ = store_state(tmp_path, request())
+    before = contents(directory)
+    digest = historical.inspect(tmp_path)[0]["evidence_sha256"]
+    script = """
+import os, sys
+from zog.host_deploy.gateway import historical
+from zog.host_deploy.workspace import save
+def interrupt(path, receipt):
+    if sys.argv[4] == 'yes':
+        save(path, receipt)
+    else:
+        (path.parent / ('.' + path.name + '-abandoned')).write_text('partial')
+    os._exit(73)
+historical.save = interrupt
+historical.retire(sys.argv[1], sys.argv[2], evidence_sha256=sys.argv[3],
+                  review_reference='review-1', confirm_obsolete=True)
+"""
+    import sys
+    result = subprocess.run([sys.executable, "-c", script, str(tmp_path), RID, digest,
+                             "yes" if after_publication else "no"], check=False)
+    assert result.returncode == 73
+    assert historical.has_retirement(tmp_path, RID) == after_publication
+    receipt = retire(tmp_path, digest=digest)
+    assert receipt == retire(tmp_path, digest=digest)
+    assert contents(directory) == before
+
+
+def test_historical_project_terminal_receipt_and_send_intents(tmp_path):
+    from zog.host_deploy.gateway.generic_pipeline import _operation_id
+    directory, state = store_state(tmp_path, request(), (
+        ("admission", "admitted"), ("dispatch", "prepared")))
+    binding, binding_sha = ledger._detached_json({
+        "schema": 4, "request_id": RID, "workspace_id": WORKSPACE,
+        "source": {"repository": "zog144/image-build"},
+        "lane": "test", "target": {"instance_id": "fixture"},
+        "monthly_pin_identity": "fixture-pin", "task": {"lane": "test"},
+        "task_catalogue_identity": "sha256:" + "f" * 64,
+    }, "binding")
+    save(directory / "dispatch.json", {"schema": 1, "request_id": RID,
+         "request_sha256": state["request_sha256"], "binding": binding, "binding_sha256": binding_sha,
+         "phase": "prepared", "prepared_at": AT})
+    steps = []
+    pipeline = "5" * 32
+    intents = tmp_path / "generic-operation-send-intents"
+    for name, operation in (("capabilities", "capabilities.inspect"),
+                            ("snapshot", "recipes.snapshot"), ("submit", "pipeline.submit")):
+        operation_id = _operation_id(RID, name)
+        remote = {"operation_id": operation_id, "operation": operation, "source": binding["source"]}
+        remote_sha = hashlib.sha256(protocol.canonical_bytes(remote)).hexdigest()
+        revision = "6" * 40
+        reviewed = dict(remote, source=dict(remote["source"], revision=revision))
+        result = {"schema": "image-build-remote-result-v1", "operation_id": operation_id,
+                  "operation_type": operation, "source_repository": "zog144/image-build",
+                  "source_revision": revision, "status": "completed", "uncertainty": False,
+                  "terminal_outcome": "completed", "failure": None,
+                  "allowed_next_operations": [], "missing_evidence_count": 0,
+                  "pipeline_id": pipeline if name == "submit" else None,
+                  "source_evidence": {"schema": "host-deploy-project-current-source-v1",
+                      "repository": "zog144/image-build", "revision": revision,
+                      "request_sha256": hashlib.sha256(protocol.canonical_bytes(reviewed) + b"\n").hexdigest()}}
+        if name == "snapshot":
+            result["recipe_identity"] = "sha256:" + "7" * 64
+            result["artifacts"] = {"recipe_snapshot": result["recipe_identity"]}
+        data = protocol.canonical_bytes(result)
+        receipt = {"schema": "host-deploy-image-build-receipt-v1",
+                   "result_representation": "normalized-summary-v1", "request_id": operation_id,
+                   "remote_request_sha256": remote_sha, "result_bytes": len(data),
+                   "result_sha256": hashlib.sha256(data).hexdigest(), "result": result}
+        step = {"name": name, "ordinal": 0, "operation_id": operation_id, "phase": "completed",
+                "request": remote, "request_sha256": remote_sha, "command_id": "command-" + name,
+                "result": receipt}
+        steps.append(step)
+        intention = {"schema": "host-deploy-generic-operation-send-once-v1", "request_id": RID,
+                     "operation_id": operation_id, "stage": name, "ordinal": 0,
+                     "remote_request_sha256": remote_sha, "binding_sha256": binding_sha,
+                     "task_catalogue_sha256": binding["task_catalogue_identity"],
+                     **{key: binding[key] for key in ("source", "lane", "target", "monthly_pin_identity", "task")}}
+        save(intents / (RID + "--" + operation_id + ".json"), intention)
+        save(intents / (RID + "--" + operation_id + ".command.json"),
+             {"schema": "host-deploy-generic-original-ssm-command-v1",
+              "send_intent_sha256": hashlib.sha256(protocol.canonical_bytes(intention)).hexdigest(),
+              "operation_id": operation_id, "command_id": step["command_id"]})
+    save(directory / "generic-pipeline.json", {"schema": "host-deploy-generic-pipeline-v1",
+         "request_id": RID, "binding_sha256": binding_sha, "phase": "completed",
+         "stages": steps, "recipe_identity": "sha256:" + "7" * 64, "pipeline_id": pipeline})
+    row = historical.inspect(tmp_path)[0]
+    assert row["classification"] == "completed", row
+    command = intents / (RID + "--" + steps[-1]["operation_id"] + ".command.json")
+    original = command.read_bytes()
+    save(command, {"invalid": "substituted"})
+    assert historical.inspect(tmp_path)[0]["classification"] == "uncertain"
+    command.write_bytes(original)
+    before = contents(tmp_path)
+    retire(tmp_path)
+    for name, data in before.items():
+        assert (tmp_path / name).read_bytes() == data
+    assert ledger.reconcile_all(tmp_path) == []
