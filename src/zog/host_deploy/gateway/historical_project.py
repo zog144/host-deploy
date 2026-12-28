@@ -235,9 +235,12 @@ def _prior_report(value, dispatch, original, prior):
     _exact(evidence, {"request_sha256", "producer_request_sha256", "binding_sha256",
                       "pipeline_sha256", "result_sha256", "attempt_statuses", "evidence_sha256"},
            "original protected evidence fields differ")
+    # A pending readback for this already-bound operation must establish
+    # every original record that reconciliation promises to preserve.
+    _require(all(_hash(evidence[key]) for key in
+                 ("producer_request_sha256", "binding_sha256", "result_sha256")),
+             "original protected readback requires complete prior record digests")
     _require(evidence["attempt_statuses"] == {}
-             and all(evidence[key] is None or _hash(evidence[key])
-                     for key in ("producer_request_sha256", "binding_sha256", "result_sha256"))
              and evidence.get("evidence_sha256") ==
              _digest({key: val for key, val in evidence.items() if key != "evidence_sha256"})
              == prior["producer"]["evidence_sha256"],
@@ -350,7 +353,7 @@ def _verify_receipt(receipt, directory, state, base, base_digest):
     # attempt status records themselves legitimately changed.
     for key in ("request", "producer_request", "binding", "result"):
         earlier = old_report["evidence"][key + "_sha256"]
-        _require(earlier is None or earlier == new_report["record_sha256"][key],
+        _require(earlier == new_report["record_sha256"][key],
                  "original protected " + key + " evidence changed")
     return {"outcome": "released", "producer_status": "pending", "compilation_success": False,
             "inspection_command_id": new_id, "pipeline_id": original["pipeline_id"],

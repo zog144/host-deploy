@@ -22,7 +22,7 @@ ATTEMPT = "image-" + "a" * 32
 TARGET = {"account_id": "123456789012", "region": "us-east-1", "instance_id": "i-" + "a" * 17}
 
 
-def fixture(root):
+def fixture(root, *, missing_prior_digest=None, changed_result=False):
     value = request()
     value["parameters"] = {"lane": hp.LANE, "task": hp.TASK}
     directory, state = store_state(root, value, (
@@ -61,6 +61,10 @@ def fixture(root):
     old_evidence = {"request_sha256": hp._digest(resolved), "producer_request_sha256": hp._digest(resolved),
                     "binding_sha256": hp._digest({"pipeline_id": PIPELINE}),
                     "pipeline_sha256": "b" * 64, "result_sha256": hp._digest(result), "attempt_statuses": {}}
+    if missing_prior_digest is not None:
+        # Model an authenticated but incomplete prior readback, including
+        # its matching retained Gateway observation hash.
+        old_evidence[missing_prior_digest] = None
     old_evidence["evidence_sha256"] = hp._digest(old_evidence)
     previous = {"schema": h._PROJECT_OBSERVATION, "project_root": project, "project_owner_uid": hp.OWNER,
                 "request_id": RID, "operation_id": RID, "source_revision": REV, "pipeline_id": PIPELINE,
@@ -86,6 +90,11 @@ def fixture(root):
     save(project_path / "gateway-requests" / RID / "request.json", resolved)
     save(op / "request.json", resolved)
     save(op / "binding.json", {"pipeline_id": PIPELINE})
+    if changed_result:
+        # A change in the complete result, not in the reader's identity/
+        # status projection. Observe the actual changed file with the
+        # fixed collector below instead of manufacturing a digest.
+        result["allowed_next_operations"] = ["different-operation"]
     save(op / "result.json", result)
     save(project_path / "state/image-build/pipelines" / PIPELINE / "pipeline.json", pipeline)
     save(project_path / "state/image-build/attempts" / ATTEMPT / "status.json", {"status": "released"})
@@ -255,6 +264,61 @@ def test_incorrect_or_incomplete_evidence_refused(tmp_path, mutation):
     assert contents(directory) == before
     assert h.inspect(tmp_path, RID)[0]["classification"] in {"active", "uncertain"}
     assert not h.has_retirement(tmp_path, RID)
+
+
+@pytest.mark.parametrize(("missing_prior_digest", "changed_result"), [
+    ("result_sha256", False),
+    ("producer_request_sha256", False),
+    ("binding_sha256", False),
+    ("result_sha256", True),
+    (None, True),
+])
+def test_complete_prior_digests_required_even_with_authenticated_later_release(
+        tmp_path, missing_prior_digest, changed_result):
+    directory, _, previous, report, prepared = fixture(
+        tmp_path, missing_prior_digest=missing_prior_digest, changed_result=changed_result)
+    original = contents(directory)
+    original_result_path = Path(previous["project_root"]) / "state/image-build/remote-operations" / RID / "result.json"
+    later_result = json.loads(original_result_path.read_text())
+    before_result = original_result_path.read_bytes()
+    assert report["result"]["status"] == later_result["status"] == "pending"
+    assert report["pipeline"]["status"] == "released"
+    assert report["record_sha256"]["result"] == hp._digest(later_result)
+    assert "allowed_next_operations" not in report["result"]
+    if changed_result:
+        assert later_result["allowed_next_operations"] == ["different-operation"]
+        original_result = dict(later_result)
+        del original_result["allowed_next_operations"]
+        assert hp._digest(original_result) != report["record_sha256"]["result"]
+        if missing_prior_digest is None:
+            assert previous["evidence"]["result_sha256"] == hp._digest(original_result)
+    if missing_prior_digest is not None:
+        assert previous["evidence"][missing_prior_digest] is None
+    # The old report's evidence hash is valid and exactly bound to the
+    # retained observation. The refusal must not rely on a stale hash.
+    assert previous["evidence"]["evidence_sha256"] == hp._digest(
+        {key: val for key, val in previous["evidence"].items() if key != "evidence_sha256"})
+    assert previous["evidence"]["evidence_sha256"] in (directory / "dispatch-observation.json").read_text()
+    row = h.inspect(tmp_path, RID)[0]
+    assert row["classification"] == "active"
+    assert row["evidence_sha256"] == prepared["base_evidence_sha256"]
+    aws = ReadOnlyAWS(previous, report, prepared)
+    reason = ("complete prior record digests" if missing_prior_digest is not None
+              else "original protected result evidence changed")
+    with pytest.raises(ValueError, match=reason):
+        run(tmp_path, prepared, aws)
+    assert aws.reads == ["command", OLD, NEW]
+    assert not hp.path(tmp_path, RID).exists()
+    row = h.inspect(tmp_path, RID)[0]
+    assert row["classification"] == "active"
+    with pytest.raises(ValueError, match="no retirement"):
+        h.retire(tmp_path, RID, evidence_sha256=row["evidence_sha256"],
+                 review_reference="retire-review", confirm_obsolete=True)
+    assert not h.has_retirement(tmp_path, RID)
+    with pytest.raises(ledger.LedgerConflict, match="historical-inspect"):
+        ledger.reconcile_all(tmp_path)
+    assert contents(directory) == original
+    assert original_result_path.read_bytes() == before_result
 
 
 @pytest.mark.parametrize("published", [False, True])
