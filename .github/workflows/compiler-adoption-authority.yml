@@ -2,7 +2,7 @@ name: Protected compiler adoption authority source fixtures
 on:
   pull_request:
   push:
-    branches: [regular/protected-compiler-adoption-authority-20261214, regular/filesystem-baseline-schema2-20261219]
+    branches: [regular/protected-compiler-adoption-authority-20261214, regular/filesystem-baseline-schema2-20261219, regular/pending-reapproval-receipt-20261228]
 permissions:
   contents: read
 jobs:
@@ -47,3 +47,34 @@ jobs:
         if: matrix.python == '3.12'
         run: |
           env ZOG_REAL_COMPILER_FIXTURE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/image-build/src:$GITHUB_WORKSPACE/companions/build-record/src:$GITHUB_WORKSPACE/companions/image-build/tests" python -B -m pytest -c /dev/null -p no:cacheprovider -q -s tests/acceptance/test_canonical_descendant_plan.py
+  existing-reapproval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest==8.4.2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/image-build
+          ref: 00c40eea3c089059d073260b87658129ccc7b94c
+          path: companions/image-build
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: zog144/build-record
+          ref: c2e7af62c78b0d7f8a9be66f697b169df5da0b72
+          path: companions/build-record
+          persist-credentials: false
+      - name: Exercise exact PR60 producer readback without changing search-only custody
+        run: |
+          prefix="$(sudo mktemp -d /var/lib/zog-existing-reapproval-XXXXXXXX)"
+          trap 'sudo rm -rf -- "$prefix"' EXIT
+          printf '%s' '{"host_id":"host-b","installation_id":"existing-reapproval-fixture"}' | sudo tee "$prefix/summary.json" >/dev/null
+          sudo chmod 0444 "$prefix/summary.json"
+          sudo chmod 0701 "$prefix"
+          export ZOG_TEST_REAPPROVAL_SUMMARY="$prefix/summary.json"
+          export PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/image-build/src:$GITHUB_WORKSPACE/companions/build-record/src:$GITHUB_WORKSPACE/companions/image-build/tests"
+          python -B -m pytest -c /dev/null -p no:cacheprovider -q -s tests/acceptance/test_existing_reapproval_receipt.py

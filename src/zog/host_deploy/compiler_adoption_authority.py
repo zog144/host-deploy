@@ -510,10 +510,66 @@ class Authority:
         need(actual == expected, "receipt missing, conflicting or superseded")
         return expected
 
-    def complete(self):
+    def reobserve_existing_reapproval(self, journal, selector, expected_sha):
+        """Read only: use the installed producer's custody verifier without
+        entering its protected-selector CLI or publishing another receipt.
+
+        The root authority has already authenticated the exact selector and
+        installation. The child runs as the selected Project owner; it cannot
+        confer authority or execute a compiler operation. A search-only
+        protected ancestor need not be opened for directory enumeration.
+        """
+        # The chain tip and exact externally observed receipt are checked
+        # before reobserving any Project-owned subject. Read the independently
+        # bound provenance bytes using the existing descriptor's digest.
+        program = """
+import hashlib, json, sys
+from pathlib import Path
+from zog.image_build import ImageBuild
+from zog.image_build.metadata import identity
+from zog.image_build.portable_adoption import _receipt_chain, _reobserve
+from zog.image_build.portable_generation import _read, _json, MAX_ENVELOPE
+from zog.image_build.provenance import Provenance
+
+state, package, generation, aid, expected, config, config_sha = sys.argv[1:]
+state = Path(state)
+raw = _read(Path(config), MAX_ENVELOPE)
+if hashlib.sha256(raw).hexdigest() != config_sha:
+    raise RuntimeError("selected provenance configuration changed")
+builder = ImageBuild(package_dir=package, state_dir=state,
+                     provenance=Provenance.from_configuration(state, _json(raw)),
+                     integrity_policy="development")
+with builder.locked():
+    receipt = _receipt_chain(state / "image-build/imports" / generation)[-1]
+    if receipt["approval_id"] != aid or identity(receipt) != expected:
+        raise RuntimeError("existing reapproval receipt missing, conflicting or superseded")
+    _reobserve(builder, generation, receipt["approval"], aid, recheck_evidence=True)
+    print(json.dumps(receipt))
+"""
+        actual = parse(self.child(journal, ["-c", program, selector["state_path"],
+            selector["package_dir"], selector["selection"]["generation"],
+            selector["selection"]["approval_id"], expected_sha,
+            selector["provenance_config"]["path"], selector["provenance_config"]["sha256"]],
+            capture=True).stdout)
+        # Compare with the independent protected decision, not merely an ID
+        # appearing in a Project-owned file or the caller's supplied digest.
+        receipt = self.receipt(journal, selector)
+        need(actual == receipt and identity(receipt) == expected_sha,
+             "existing reapproval receipt readback differs")
+        return receipt
+
+    def complete(self, *, expected_existing_reapproval_receipt_sha256=None):
         with self.locked():
             journal = self.journal()
             need(journal and journal["phase"] in ("pending","promoting"), "no pending adoption")
+            existing = expected_existing_reapproval_receipt_sha256
+            if existing is not None:
+                existing = hexid(existing)
+                need(journal["decision"]["approval"]["kind"] ==
+                     "portable-generation-adoption-reapproval-v1",
+                     "existing receipt completion requires a pending reapproval")
+                need(journal["receipt"] is None or journal["receipt"] == existing,
+                     "existing reapproval receipt conflicts with promotion intent")
             if journal["phase"] == "promoting":
                 # A lost current publication is reconciled only for the
                 # same protected decision, never from a historical selector.
@@ -529,17 +585,26 @@ class Authority:
             # before reapproval, not merely before the final selector write.
             with self.no_old_grants(decision):
                 pass
-            operation = ("generation-reapprove" if decision["approval"]["kind"] ==
-                         "portable-generation-adoption-reapproval-v1" else "generation-adopt")
-            output = self.producer(journal, pending, [operation, pending["selection"]["generation"],
-                "--approval", pending["approval"]["path"], "--expected-approval-id",
-                pending["selection"]["approval_id"]], capture=True)
-            receipt = self.receipt(journal, pending)
-            need(parse(output.stdout) == receipt and
-                 (journal["receipt"] is None or journal["receipt"] == identity(receipt)),
+            if existing is not None:
+                # Explicit administrative recovery of an independently
+                # observed successful producer operation. Never fall back to
+                # rerunning the producer if its receipt is absent or stale.
+                receipt = self.reobserve_existing_reapproval(journal, pending, existing)
+            else:
+                operation = ("generation-reapprove" if decision["approval"]["kind"] ==
+                             "portable-generation-adoption-reapproval-v1" else "generation-adopt")
+                output = self.producer(journal, pending, [operation, pending["selection"]["generation"],
+                    "--approval", pending["approval"]["path"], "--expected-approval-id",
+                    pending["selection"]["approval_id"]], capture=True)
+                receipt = self.receipt(journal, pending)
+                need(parse(output.stdout) == receipt, "adoption receipt readback differs")
+            need(journal["receipt"] is None or journal["receipt"] == identity(receipt),
                  "adoption receipt readback differs")
             self.freshness(journal, pending, "promote")
             with self.no_old_grants(decision):
+                if existing is not None:
+                    need(self.receipt(journal, pending) == receipt,
+                         "existing reapproval receipt changed before promotion")
                 journal = self.save(journal, "promoting", identity(receipt))
                 current = dict(pending, phase="current")
                 self.write(self.current, canonical(current))
@@ -735,7 +800,9 @@ def main():
     select = subs.add_parser("select-installation")
     select.add_argument("selection", type=Path)
     select.add_argument("--expected-selection-sha256", required=True)
-    subs.add_parser("complete")
+    complete = subs.add_parser("complete")
+    complete.add_argument("--expected-existing-reapproval-receipt-sha256",
+                          help="canonical digest of the independently observed, already-produced reapproval receipt")
     subs.add_parser("invalidate")
     publish = subs.add_parser("publish-plan")
     publish.add_argument("plan", type=Path)
@@ -758,7 +825,9 @@ def main():
     elif args.operation == "select-installation":
         print(json.dumps(authority.select_installation(args.selection, args.expected_selection_sha256), indent=2))
     elif args.operation == "complete":
-        print(json.dumps(authority.complete(), indent=2))
+        print(json.dumps(authority.complete(
+            expected_existing_reapproval_receipt_sha256=args.expected_existing_reapproval_receipt_sha256),
+            indent=2))
     elif args.operation == "invalidate":
         authority.invalidate()
     elif args.operation == "publish-plan":
