@@ -474,3 +474,114 @@ def test_pr56_filesystem_baseline_actual_producer_and_protected_opening(fixture,
     substituted["baseline_id"] = "0"*64
     with pytest.raises(Exception, match="custody"):
         _same_custody(subject, substituted)
+
+
+def _pending_reapproval(fixture, monkeypatch):
+    auth, path, _, decision, old_receipt = fixture
+    approval = dict(decision["approval"], kind="portable-generation-adoption-reapproval-v1",
+                    predecessor_approval_id=old_receipt["approval_id"],
+                    predecessor_receipt=a.identity(old_receipt))
+    decision["approval"] = approval
+    decision["approval_id"] = a.identity(approval)
+    path.write_bytes(a.canonical(decision))
+    receipt = dict(old_receipt, approval=approval, approval_id=decision["approval_id"])
+    pending = auth.prepare(path, a.digest(path.read_bytes()))
+    # Exercise the real receipt equality boundary. Only the selected-user
+    # subprocess is a fixture; the producer must never be called in this mode.
+    monkeypatch.setattr(auth, "receipt", a.Authority.receipt.__get__(auth))
+    def forbid(*args, **kwargs):
+        pytest.fail("existing receipt completion reran the producer")
+    monkeypatch.setattr(auth, "producer", forbid)
+    return auth, pending, receipt
+
+
+@pytest.mark.parametrize("damage", [None, "missing", "wrong-tip", "wrong-digest",
+                                    "stale-custody", "stale-installation-first",
+                                    "stale-installation-last", "changed-before-promotion",
+                                    "active-grant"])
+def test_existing_reapproval_completion(fixture, monkeypatch, damage):
+    auth, pending, receipt = _pending_reapproval(fixture, monkeypatch)
+    expected = a.identity(receipt)
+    events = []
+    def freshness(journal, selector, operation):
+        assert selector == pending
+        events.append(operation)
+        if damage == {"adopt": "stale-installation-first",
+                      "promote": "stale-installation-last"}[operation]:
+            raise a.AuthorityError("actual installation changed")
+    monkeypatch.setattr(auth, "freshness", freshness)
+    def child(journal, args, *, capture=False):
+        assert capture and args[0] == "-c"
+        if "_reobserve" in args[1]:
+            events.append("reobserve")
+            assert args[5] == receipt["approval_id"]
+            assert args[6] == expected
+            if damage in ("missing", "stale-custody", "wrong-digest"):
+                raise subprocess.CalledProcessError(1, args[:1])
+            return SimpleNamespace(stdout=a.canonical(receipt))
+        events.append("readback")
+        value = receipt
+        if damage == "wrong-tip" or (damage == "changed-before-promotion" and events.count("readback") == 2):
+            value = dict(receipt, approval_id="9"*64)
+        return SimpleNamespace(stdout=a.canonical(value))
+    monkeypatch.setattr(auth, "child", child)
+    if damage == "active-grant":
+        grant = a.GRANTS / (a.digest(str(Path(pending["state_path"]).parent).encode())+"-"+"a"*32+".json")
+        grant.write_text("{}")
+    if damage == "wrong-digest":
+        expected = "f"*64
+    if damage is None:
+        current = auth.complete(expected_existing_reapproval_receipt_sha256=expected)
+        assert current == dict(pending, phase="current")
+        assert auth.journal()["receipt"] == a.identity(receipt)
+        assert events == ["adopt", "reobserve", "readback", "promote", "readback"]
+    else:
+        with pytest.raises((a.AuthorityError, subprocess.CalledProcessError)):
+            auth.complete(expected_existing_reapproval_receipt_sha256=expected)
+        assert auth.journal()["phase"] == "pending"
+        assert a.parse(auth.current.read_bytes()) == pending
+        assert auth.journal()["receipt"] is None
+
+
+def test_existing_receipt_refuses_initial_adoption(fixture):
+    auth, path, sha, _, receipt = fixture
+    auth.prepare(path, sha)
+    with pytest.raises(a.AuthorityError, match="requires a pending reapproval"):
+        auth.complete(expected_existing_reapproval_receipt_sha256=a.identity(receipt))
+    assert auth.journal()["phase"] == "pending"
+
+
+def test_existing_reapproval_promotion_retry(fixture, monkeypatch):
+    auth, pending, receipt = _pending_reapproval(fixture, monkeypatch)
+    monkeypatch.setattr(auth, "child", lambda *args, **kwargs:
+                        SimpleNamespace(stdout=a.canonical(receipt)))
+    write = auth.write
+    def cut(path, raw, **kwargs):
+        write(path, raw, **kwargs)
+        if path == auth.current and a.parse(raw)["phase"] == "current":
+            raise OSError("cut")
+    expected = a.identity(receipt)
+    with monkeypatch.context() as m:
+        m.setattr(auth, "write", cut)
+        with pytest.raises(OSError, match="cut"):
+            auth.complete(expected_existing_reapproval_receipt_sha256=expected)
+    assert auth.journal()["phase"] == "promoting"
+    with pytest.raises(a.AuthorityError, match="conflicts with promotion intent"):
+        auth.complete(expected_existing_reapproval_receipt_sha256="f"*64)
+    assert auth.complete(expected_existing_reapproval_receipt_sha256=expected) == dict(pending, phase="current")
+
+
+@pytest.mark.parametrize("stale", ["boot", "selection"])
+def test_existing_reapproval_refuses_stale_protected_selection(fixture, monkeypatch, stale):
+    auth, pending, receipt = _pending_reapproval(fixture, monkeypatch)
+    def forbid(*args, **kwargs):
+        pytest.fail("stale protected selection reached producer readback")
+    monkeypatch.setattr(auth, "child", forbid)
+    if stale == "boot":
+        monkeypatch.setattr(a, "boot", lambda: "stale-boot-fixture")
+    else:
+        auth.current_installation.unlink()
+    with pytest.raises((a.AuthorityError, FileNotFoundError)):
+        auth.complete(expected_existing_reapproval_receipt_sha256=a.identity(receipt))
+    assert auth.journal()["phase"] == "pending"
+    assert a.parse(auth.current.read_bytes()) == pending
