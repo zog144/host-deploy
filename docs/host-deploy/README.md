@@ -19,6 +19,7 @@ See [host inventory and provisioning](guide/host-inventory-and-provisioning.md),
 ## Chapters
 
 - [Host inventory and provisioning](guide/host-inventory-and-provisioning.md)
+- [AWS Host-registry inventory timer](guide/registry-inventory-timer.md)
 - [Authentication and ownership](guide/authentication-and-ownership.md)
 - [Compiler gateway and dispatch](guide/compiler-gateway-and-dispatch.md)
 - [Compiler owner RPC for station-access](guide/compiler-owner-rpc.md)

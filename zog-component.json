@@ -26,6 +26,8 @@
     "host-deploy-cert-delivery@.service",
     "certificate-renewal@.service",
     "certificate-renewal@.timer",
+    "zog-host-inventory.service",
+    "zog-host-inventory.timer",
     "gateway/*.service"
   ],
   "license_notice_paths": [

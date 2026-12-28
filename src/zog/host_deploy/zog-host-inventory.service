@@ -1,0 +1,17 @@
+[Unit]
+Description=Refresh Zog Station-access AWS host inventory
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=station-access
+Group=station-access
+WorkingDirectory=/opt/station-access
+Environment=DJANGO_SETTINGS_MODULE=zog.station_access.project.settings
+Environment=STATION_ACCESS_STATE_DIRECTORY=/var/lib/station-access
+Environment=STATION_ACCESS_DEBUG=0
+Environment=HOST_DNS_CONFIGURATION=/var/lib/station-access/dns-controller/configuration.json
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/station-access/venv/bin/python -m django scan_host_inventory
+TimeoutStartSec=120s

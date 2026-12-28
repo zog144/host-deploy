@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh AWS inventory before Zog DNS evidence expires
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=3min
+AccuracySec=15s
+Unit=zog-host-inventory.service
+
+[Install]
+WantedBy=timers.target

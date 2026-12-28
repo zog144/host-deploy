@@ -81,6 +81,11 @@ a replacement after termination. Initialize a new workspace for a new host.
 Use checkpoint handoff to transfer ownership between environments rather than
 operating cloned workspace copies concurrently.
 
+For a newly created or replaced AWS Host-registry using the native Station-access
+installation, complete the [registry inventory timer setup](docs/host-deploy/guide/registry-inventory-timer.md)
+explicitly after Station-access state and the instance role are ready. This is
+not enabled on ordinary compiler or residential hosts.
+
 ## Jobs, recovery and shutdown
 
 A job recipe describes argv, environment, timeout and result paths; see

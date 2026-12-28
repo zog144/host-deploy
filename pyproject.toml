@@ -25,7 +25,7 @@ host-deploy-cert-renewal = "zog.host_deploy.certificate_renewal_timer:main"
 version = {attr = "zog.host_deploy.__version__"}
 
 [tool.setuptools.package-data]
-"zog.host_deploy" = ["beacon_sources.json", "beacon_installation/*", "station-portal@.service", "station-evaluator@.service", "station-evaluator@.timer", "host-deploy-cert-delivery@.service", "certificate-renewal@.service", "certificate-renewal@.timer"]
+"zog.host_deploy" = ["beacon_sources.json", "beacon_installation/*", "station-portal@.service", "station-evaluator@.service", "station-evaluator@.timer", "host-deploy-cert-delivery@.service", "certificate-renewal@.service", "certificate-renewal@.timer", "zog-host-inventory.service", "zog-host-inventory.timer"]
 "zog.host_deploy.gateway" = ["*.service"]
 
 [tool.setuptools.packages.find]

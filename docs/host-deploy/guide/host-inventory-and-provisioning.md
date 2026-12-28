@@ -24,6 +24,15 @@ The [component manual](../README.md), [interface reference](interface-reference.
 
 The [generic job contract](../JOBS.md) uses trusted ZIP sources and argv recipes; it is **not** a sandbox for untrusted arbitrary users. Jobs may outlive the calling Work container. Small-box sample resources in [starter recipes](../STARTER-RECIPES.md) are for targeted acceptance, not a recommendation for LFS compiler workloads.
 
+## AWS Host-registry replacement checklist
+
+After provisioning an approved AWS Host-registry and restoring the existing
+native Station-access state, install and enable the packaged [inventory service
+and timer](registry-inventory-timer.md). Verify a fresh successful regional
+scan before accepting the DNS worker. Do not install this role-specific timer
+on ordinary Hosts, start a second DNS writer, or interpret an inventory scan
+as provider-write authorization.
+
 ## Registered host discovery and enrollment
 
 Installing a host-discover beacon is an **explicit supported host operation**, not something that happens by copying station-access source to a host. The [signed discovery installer](../DISCOVERY.md) requires the matching command center readiness, reviewed exact host-discover/host-identify source pins, suitable target Python, account/instance binding and appropriate public/custom CA trust. The host creates its durable key locally; the command center must separately approve the fingerprint. Saving an installation receipt does not grant archive collection, DNS authority or remote compiler control.
