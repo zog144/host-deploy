@@ -423,11 +423,41 @@ def main(argv=None):
     retirement.add_argument("--confirm-obsolete", required=True, action="store_true",
                             help="Confirm no outstanding operation after independent owner review")
 
+    project_plan = commands.add_parser("historical-project-prepare",
+        help="Read-only preparation of the fixed historical Project observation")
+    project_plan.add_argument("request_id")
+    project_plan.add_argument("--evidence-sha256", required=True)
+    project_reconcile = commands.add_parser("historical-project-reconcile",
+        help="Bind authenticated existing released Project readback; never submit")
+    project_reconcile.add_argument("request_id")
+    project_reconcile.add_argument("--evidence-sha256", required=True)
+    project_reconcile.add_argument("--inspection-command-id", required=True)
+    project_reconcile.add_argument("--review-reference", required=True)
+    project_reconcile.add_argument("--confirm-release", action="store_true", required=True)
+    project_reconcile.add_argument("--reviewed-script-sha256",
+        help="Exact separately reviewed pre-existing read-only inspection script digest")
+
     from .operator_commands import add_commands, dispatch_cli
     add_commands(commands)
     arguments = parser.parse_args(argv)
     state_directory = Path(arguments.state_directory)
     if dispatch_cli(arguments, state_directory):
+        return
+
+    if arguments.command == "historical-project-prepare":
+        from .historical_project import prepare
+        print(json.dumps(prepare(state_directory, arguments.request_id,
+                                 evidence_sha256=arguments.evidence_sha256), sort_keys=True))
+        return
+    if arguments.command == "historical-project-reconcile":
+        from .historical_project import reconcile
+        print(json.dumps(reconcile(
+            state_directory, arguments.request_id,
+            evidence_sha256=arguments.evidence_sha256,
+            inspection_command_id=arguments.inspection_command_id,
+            review_reference=arguments.review_reference,
+            confirm_release=arguments.confirm_release,
+            reviewed_script_sha256=arguments.reviewed_script_sha256), sort_keys=True))
         return
 
     if arguments.command == "historical-inspect":

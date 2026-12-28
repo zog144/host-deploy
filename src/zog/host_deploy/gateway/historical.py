@@ -111,6 +111,16 @@ def request_ids(root, *, strict=False):
             if (not path.name.endswith(".json") or path.stem not in ids
                     or path.is_symlink() or not path.is_file()):
                 raise ValueError("invalid or orphaned gateway retirement receipt")
+    # Reconciliation receipts are independent of retirement tombstones.
+    # A staged write is not authoritative; canonical orphan receipts refuse.
+    releases = _directory(root, "historical-project-releases")
+    if releases.exists():
+        for path in releases.iterdir():
+            if path.name.startswith("."):
+                continue
+            if (not path.name.endswith(".json") or path.stem not in ids
+                    or path.is_symlink() or not path.is_file()):
+                raise ValueError("invalid or orphaned Project release receipt")
     return ids
 
 
@@ -180,6 +190,11 @@ def _snapshot(root, request_id):
                     owner = None
                 if not isinstance(owner, str) or not _ID.fullmatch(owner) or owner == request_id:
                     measure(path, "gateway/" + stages.name + "/" + path.name)
+    # Include the original append-only release proof in any later retirement
+    # evidence; pre-publication staging outside the request is not evidence.
+    release = _directory(root, "historical-project-releases") / (request_id + ".json")
+    if release.exists() or release.is_symlink():
+        measure(release, "gateway/historical-project-releases/" + release.name)
     manifest = files if state_present else {"request_id": request_id, "evidence": files}
     return directory, files, hashlib.sha256(protocol.canonical_bytes(manifest)).hexdigest()
 
@@ -759,6 +774,16 @@ def _classify(directory, state, files):
                 raise ValueError("transport identity differs")
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return "uncertain", "SQS transport evidence is inconsistent or unsupported"
+    release_name = "gateway/historical-project-releases/" + state["request_id"] + ".json"
+    if release_name in external:
+        from .historical_project import verify
+        try:
+            proof = verify(directory.parents[1], state["request_id"])
+            if proof["outcome"] != "released":
+                raise ValueError("invalid release outcome")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+            return "uncertain", "historical Project release reconciliation evidence differs or is incomplete"
+        return "completed", "owned Project pipeline and attempts released; original producer pending; external confirmation required"
     if stages["dispatch"] == "not_started" and stages["completion"] == "not_started":
         if names <= _BASIC:
             return "obsolete_candidate", "no dispatch or execution evidence; owner must confirm obsolescence"
@@ -874,6 +899,15 @@ def _observe(root, request_id):
         result["states"] = state["states"]
         result["operation"] = state["request"]["operation"]
         result["classification"], result["reason"] = _classify(directory, state, files)
+        if (result["classification"] == "completed"
+                and any(item["path"] == "gateway/historical-project-releases/" + request_id + ".json"
+                        for item in files)):
+            from .historical_project import verify
+            try:
+                result["project_reconciliation"] = verify(root, request_id)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+                result["classification"] = "uncertain"
+                result["reason"] = "historical Project release reconciliation evidence differs"
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         pass
     if _snapshot(root, request_id)[2] != digest:
