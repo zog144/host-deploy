@@ -75,6 +75,79 @@ On the reviewed active registry only, before enabling its single DNS writer:
    provider writes. Inventory success is not a DNS write or proof of provider
    permissions, destination ownership, or public propagation.
 
+## Optional: enable the reviewed central DNS writer
+
+The Network-register shared scheduled worker is a **separate** service and
+timer, initially inspect-only. The inventory units do not change its mode.
+On a native Station-access registry, after the owner explicitly authorizes
+provider writes and the previous writer is fenced, verify that:
+
+- The selected controller is active/shared, credentials and the existing
+  vault are readable under the actual service identity, the intended
+  destination(s) and membership are reviewed, and no unresolved operation
+  remains. Check those destinations rather than assuming an acceptance-test
+  namespace is a production namespace. Do not infer ownership of existing
+  provider records or automatically assign every discovered Host.
+- The real `zog-shared-dns-worker.service` in **inspection** mode succeeds
+  with fresh signed and AWS inventory evidence. A manually constructed
+  environment may omit the dedicated vault configuration and is not equivalent
+  to the service's environment. Never print or copy provider secrets.
+- The source-selected Network-register worker has the supported `--apply`
+  option and the actual unit uses the native systemd account, environment
+  file and command shown below. If not, review the new layout before using
+  this example. Do not replace unknown service overrides.
+
+For the documented native layout, stop the existing DNS timer, let any active
+worker finish, and run a final inspection. The SQLite database uses a rollback
+journal adjacent to the database, and the worker's reconciliation updates
+the Station-access assignment projection. Write access to the DNS ledger and
+receipt directory alone is therefore insufficient.
+
+Install this **opt-in, root-owned** drop-in (mode 0644) at
+`/etc/systemd/system/zog-shared-dns-worker.service.d/20-provider-writes.conf`
+only after reviewing the existing effective unit and verifying the paths.
+This example keeps the existing user/group, environment file, and
+`ProtectSystem=strict`, grants access to native application state for the
+SQLite journal, and explicitly keeps the provider vault, signing authority
+and deployment secrets read-only:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/opt/station-access/venv/bin/python -B -m zog.network_register.scheduled_worker --receipt-dir /var/lib/station-access/dns-worker-runs --apply
+ReadWritePaths=/var/lib/station-access
+ReadOnlyPaths=/var/lib/station-access/vault /var/lib/station-access/managed-authority /var/lib/station-access/deployment-secrets.json
+```
+
+Do not create missing keys, vaults or controller state to satisfy these paths.
+The drop-in does not change the existing destination selection, grant provider
+credentials, or circumvent the signed evidence gate. Restore the correct
+SELinux labels where applicable. Verify the effective unit, run one finite
+write cycle, inspect its durable receipt and matching registry/ledger
+projection, and only then resume the existing timer:
+
+```sh
+sudo systemd-analyze verify /etc/systemd/system/zog-shared-dns-worker.{service,timer}
+sudo systemctl daemon-reload
+sudo systemctl show zog-shared-dns-worker.service -p ExecStart -p User -p Group -p ProtectSystem -p ReadWritePaths -p ReadOnlyPaths
+sudo systemctl start zog-shared-dns-worker.service
+sudo systemctl show zog-shared-dns-worker.service -p Result -p ExecMainStatus
+sudo journalctl -u zog-shared-dns-worker.service -n 20 --no-pager
+# After successful, reviewed result and authoritative DNS readback:
+sudo systemctl enable --now zog-shared-dns-worker.timer
+sudo systemctl list-timers --all zog-shared-dns-worker.timer
+```
+
+A successful apply receipt is not a substitute for checking the intended DNS
+names at their authoritative nameservers. An uncertain or conflicting
+provider result requires the existing supported operation recovery; do not
+replay it or automatically reverse a provider write. To return to inspection
+mode, fence the timer, wait for the worker to be inactive, remove only this
+specific opt-in drop-in, reload systemd, and verify the effective command and
+an inspection receipt before resuming the timer. Preserve all ledgers and
+receipts. The write-mode choice is a deployment policy, not an automatic
+package installation action.
+
 ## Operation and recovery
 
 ```sh
