@@ -505,6 +505,145 @@ def test_completed_ssm_call_with_legacy_failed_build_preserved(tmp_path):
     assert ledger.reconcile_all(tmp_path) == []
 
 
+def _early_request_error_fixture(root):
+    # PR51's direct Project-current sender used the eight-field projection
+    # and hashed the *full* Image-build d78dfb74 request-error constructor.
+    # All values are synthetic; no native evidence or paths are included.
+    directory, state = store_state(root, request(), (
+        ("admission", "admitted"), ("dispatch", "prepared"), ("dispatch", "submitted"),
+        ("completion", "pending"), ("completion", "completed")))
+    remote = {
+        "schema": "image-build-remote-operation-v1", "operation_id": RID,
+        "operation": "pipeline.submit", "source": {"repository": "zog144/image-build"},
+        "arguments": {"mode": "image",
+                      "targets": ["libpng-final", "freetype-final", "fontconfig-final"]},
+    }
+    binding = {"schema": 4, "request_id": RID, "workspace_id": WORKSPACE,
+               "target": {"instance_id": "fixture", "region": "fixture", "account_id": "fixture"},
+               "project_root": "/fixture/project", "python_executable": "/fixture/python",
+               "remote_request": remote,
+               "remote_request_sha256": hashlib.sha256(protocol.canonical_bytes(remote)).hexdigest()}
+    binding, binding_sha = ledger._detached_json(binding, "binding")
+    dispatch = {"schema": 1, "request_id": RID, "request_sha256": state["request_sha256"],
+                "binding": binding, "binding_sha256": binding_sha, "phase": "submitted",
+                "prepared_at": AT, "attempt_started_at": AT, "command_id": COMMAND, "submitted_at": AT}
+    save(directory / "dispatch.json", dispatch)
+    _observation(directory, {"schema": "host-deploy-direct-ssm-observation-v1",
+                             "command_id": COMMAND, "status": "Success"})
+    full = {
+        "schema": "image-build-remote-result-v1", "operation_id": RID,
+        "operation_type": "pipeline.submit", "source_repository": "zog144/image-build",
+        "source_revision": "d78dfb74b8ce51f6160877edeb01343bd00759be",
+        "recipe_identity": None, "pipeline_id": None, "attempt_ids": [],
+        "selected_generation": None, "package": None, "stage": None, "phase": None,
+        "status": "failed", "terminal_outcome": "request-error",
+        "failure": {"type": "ImageBuildError", "reason": "synthetic request error"},
+        "controller_jobs": [], "log_locators": [], "artifacts": {}, "provenance": {},
+        "uncertainty": False, "missing_evidence": [], "allowed_next_operations": [],
+        "predecessor": None,
+    }
+    # Reproduce the reported full-result length with a synthetic reason.
+    size = len(json.dumps(full, sort_keys=True, separators=(",", ":")).encode())
+    full["failure"]["reason"] += "x" * (729 - size)
+    return directory, dispatch, full
+
+
+def _early_request_error_receipt(dispatch, full):
+    # The historical sender's raw measurement and projection are distinct.
+    raw = json.dumps(full, sort_keys=True, separators=(",", ":")).encode()
+    return {"schema": "host-deploy-image-build-receipt-v1", "request_id": RID,
+            "remote_request_sha256": dispatch["binding"]["remote_request_sha256"],
+            "result_sha256": hashlib.sha256(raw).hexdigest(), "result_bytes": len(raw),
+            "result": {key: full[key] for key in (
+                "status", "pipeline_id", "source_revision", "recipe_identity",
+                "selected_generation", "terminal_outcome", "failure", "allowed_next_operations")}}
+
+
+def test_early_request_error_requires_full_original_digest(tmp_path):
+    directory, dispatch, full = _early_request_error_fixture(tmp_path)
+    receipt = _early_request_error_receipt(dispatch, full)
+    assert receipt["result_bytes"] == 729
+    assert len(json.dumps(receipt["result"], sort_keys=True, separators=(",", ":")).encode()) != 729
+    _result(directory, receipt, completion="completed")
+    before = contents(directory)
+    assert historical._retained_producer_receipt(receipt, dispatch, "completed") == {
+        "request_id": RID, "source_revision": full["source_revision"],
+        "pipeline_id": None, "status": "failed", "uncertainty": False}
+    row = historical.inspect(tmp_path, RID)[0]
+    assert row["classification"] == "completed"
+    assert "external confirmation required" in row["reason"]
+    assert contents(directory) == before
+    assert not historical.has_retirement(tmp_path, RID)
+    # Only the established explicit, digest-bound retirement path can exclude it.
+    first = retire(tmp_path)
+    assert first == retire(tmp_path)
+    assert contents(directory) == before
+    assert ledger.reconcile_all(tmp_path) == []
+
+
+@pytest.mark.parametrize("changed", [
+    {"uncertainty": True}, {"attempt_ids": ["unresolved-attempt"]},
+    {"missing_evidence": [{"kind": "pipeline-record"}]},
+    {"controller_jobs": ["unresolved-job"]}, {"reconciliation_required": True},
+    {"predecessor": OTHER}, {"operation_id": OTHER},
+    {"source_revision": "a" * 40}, {"status": "released"},
+    {"pipeline_id": "a" * 32}, {"terminal_outcome": "success"},
+    {"failure": {"type": "ImageBuildError", "reason": ""}},
+])
+def test_early_request_error_refuses_other_full_results(tmp_path, changed):
+    directory, dispatch, full = _early_request_error_fixture(tmp_path)
+    full.update(changed)
+    _result(directory, _early_request_error_receipt(dispatch, full), completion="completed")
+    _assert_blocked(tmp_path, directory)
+
+
+@pytest.mark.parametrize("mutation", ["digest", "size", "summary", "missing", "surplus", "request", "binding"])
+def test_early_request_error_refuses_changed_receipt(tmp_path, mutation):
+    directory, dispatch, full = _early_request_error_fixture(tmp_path)
+    receipt = _early_request_error_receipt(dispatch, full)
+    if mutation == "digest":
+        receipt["result_sha256"] = "0" * 64
+    elif mutation == "size":
+        receipt["result_bytes"] += 1
+    elif mutation == "summary":
+        receipt["result"]["failure"]["reason"] += "changed"
+    elif mutation == "missing":
+        del receipt["result"]["failure"]
+    elif mutation == "surplus":
+        receipt["result"]["uncertainty"] = False
+    elif mutation == "request":
+        receipt["request_id"] = OTHER
+    else:
+        receipt["remote_request_sha256"] = "0" * 64
+    _result(directory, receipt, completion="completed")
+    _assert_blocked(tmp_path, directory)
+
+
+def test_early_request_error_refuses_other_bound_request_template(tmp_path):
+    directory, dispatch, full = _early_request_error_fixture(tmp_path)
+    binding = dispatch["binding"]
+    remote = binding["remote_request"]
+    remote["arguments"]["targets"] = ["other-final"]
+    binding["remote_request_sha256"] = hashlib.sha256(protocol.canonical_bytes(remote)).hexdigest()
+    binding, digest = ledger._detached_json(binding, "changed binding")
+    dispatch.update(binding=binding, binding_sha256=digest)
+    save(directory / "dispatch.json", dispatch)
+    _result(directory, _early_request_error_receipt(dispatch, full), completion="completed")
+    _assert_blocked(tmp_path, directory)
+
+
+@pytest.mark.parametrize("status", [None, "InProgress", "Failed"])
+def test_early_request_error_requires_original_success_observation(tmp_path, status):
+    directory, dispatch, full = _early_request_error_fixture(tmp_path)
+    _result(directory, _early_request_error_receipt(dispatch, full), completion="completed")
+    if status is None:
+        (directory / "dispatch-observation.json").unlink()
+    else:
+        _observation(directory, {"schema": "host-deploy-direct-ssm-observation-v1",
+                                 "command_id": COMMAND, "status": status})
+    _assert_blocked(tmp_path, directory)
+
+
 def _legacy_claim(dispatch, *, pipeline=PIPELINE):
     return {"schema": "host-deploy-project-current-legacy-receipt-v1", "request_id": RID,
             "command_id": COMMAND, "compiler_instance_id": "fixture",
