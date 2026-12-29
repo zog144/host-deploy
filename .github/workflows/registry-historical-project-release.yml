@@ -1,9 +1,9 @@
 name: Historical Project release reconciliation
 on:
   pull_request:
-    branches: [registry-ssh-historical-integration]
+    branches: [registry-ssh-historical-integration, registry-historical-project-release]
   push:
-    branches: [registry-historical-project-release]
+    branches: [registry-historical-project-release, registry-historical-early-request-error]
 permissions:
   contents: read
 jobs:
