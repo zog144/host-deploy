@@ -29,6 +29,9 @@ _DIRECT_OBSERVATION = "host-deploy-direct-ssm-observation-v1"
 _PROJECT_OBSERVATION = "host-deploy-project-current-observation-v1"
 _SSM_TERMINAL = {"Failed": "failed", "TimedOut": "timed_out", "Cancelled": "cancelled"}
 _SSM_PENDING = {"Pending", "InProgress", "Delayed", "Cancelling", "InvocationDoesNotExist"}
+_EARLY_REQUEST_ERROR_FIELDS = {"status", "pipeline_id", "source_revision", "recipe_identity",
+                               "selected_generation", "terminal_outcome", "failure",
+                               "allowed_next_operations"}
 _BASIC = {"state.json", "transport.json", "admission.json"}
 _EXECUTION = {"dispatch.json", "runtime-preflight.json", "dispatch-observation.json",
               "remote-result.json", "generic-pipeline.json", "original-ssm-receipt-claim.json"}
@@ -536,6 +539,68 @@ def _normalized_project_terminal(result):
     return None
 
 
+def _verified_early_request_error(result, dispatch, completion):
+    """Verify the original full-result digest, not just the reduced summary.
+
+    Host-deploy b3532a21c5d4100cc2adb99a0f58a866d3eada03
+    gateway/project_current.py (259-272) retained eight fields but hashed the
+    complete canonical producer result. Image-build d78dfb74b8ce51f6160877edeb01343bd00759be
+    remote_operations.py (1057-1093, 1885-1895) has exactly one request-error
+    constructor. Only that pinned result shape is recoverable from a projection.
+    A digest/size mismatch leaves the omitted fields unknown; never silently
+    default uncertainty, invent a release, or persist the candidate preimage.
+    """
+    observed = result["result"]
+    remote = dispatch["binding"]["remote_request"]
+    if (not isinstance(observed, dict) or set(observed) != _EARLY_REQUEST_ERROR_FIELDS
+            or completion != "completed"
+            or observed["source_revision"] != "d78dfb74b8ce51f6160877edeb01343bd00759be"
+            or observed["status"] != "failed" or observed["terminal_outcome"] != "request-error"
+            or observed["pipeline_id"] is not None or observed["recipe_identity"] is not None
+            or observed["selected_generation"] is not None or observed["allowed_next_operations"] != []
+            or set(remote) != {"schema", "operation_id", "operation", "source", "arguments"}
+            or remote["schema"] != "image-build-remote-operation-v1"
+            or remote["operation_id"] != dispatch["request_id"]
+            or remote["operation"] != "pipeline.submit"
+            or remote["source"] != {"repository": "zog144/image-build"}
+            or remote["arguments"] != {"mode": "image",
+                "targets": ["libpng-final", "freetype-final", "fontconfig-final"]}):
+        raise ValueError("unrecognized legacy producer summary")
+    failure = observed["failure"]
+    if (not isinstance(failure, dict) or set(failure) != {"type", "reason"}
+            or any(type(failure[k]) is not str or not failure[k] for k in ("type", "reason"))):
+        raise ValueError("early request-error failure shape differs")
+    # The full constructor includes the following fields. Verify them by
+    # comparing its candidate preimage of the ORIGINAL retained raw digest.
+    # None of these inferred candidate values is used unless both checks pass.
+    candidate = {
+        **observed,
+        "schema": "image-build-remote-result-v1",
+        "operation_id": remote["operation_id"],
+        "operation_type": remote["operation"],
+        "source_repository": remote["source"]["repository"],
+        "attempt_ids": [],
+        "package": None,
+        "stage": None,
+        "phase": None,
+        "controller_jobs": [],
+        "log_locators": [],
+        "artifacts": {},
+        "provenance": {},
+        "uncertainty": False,
+        "missing_evidence": [],
+        "predecessor": None,
+    }
+    encoded = json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
+    if (len(encoded) != result["result_bytes"]
+            or hashlib.sha256(encoded).hexdigest() != result["result_sha256"]):
+        raise ValueError("early request-error full result digest or size differs")
+    # The exact producer schema has no reconciliation_required member; the
+    # accepted PR64 normalizer derives it from uncertainty and missing evidence.
+    # This establishes a failed producer response, not a released pipeline.
+    return candidate
+
+
 def _retained_producer_receipt(result, dispatch, completion):
     binding = dispatch["binding"]
     expected = {"schema", "request_id", "remote_request_sha256", "result_sha256", "result_bytes", "result"}
@@ -557,13 +622,16 @@ def _retained_producer_receipt(result, dispatch, completion):
                 raise ValueError("normalized Project producer terminal outcome is not established")
         else:
             # Earlier direct forwarding classified the call as completed
-            # even when its returned producer status was failed. Its raw
-            # result digest is not reconstructed from the reduced summary.
+            # even when its returned producer status was failed. The usual
+            # reduced summary does not permit reconstruction. The earlier,
+            # exact request-error constructor is checked separately below.
             fields = {"status", "pipeline_id", "source_revision", "recipe_identity",
                       "selected_generation", "terminal_outcome", "failure",
                       "allowed_next_operations", "uncertainty", "attempt_ids", "reconciliation_required"}
-            if set(observed) != fields or binding["remote_request"]["source"] != {"repository": "zog144/image-build"}:
+            if binding["remote_request"]["source"] != {"repository": "zog144/image-build"}:
                 raise ValueError("unrecognized legacy producer summary")
+            if set(observed) != fields:
+                observed = _verified_early_request_error(result, dispatch, completion)
     else:
         from .image_build_execution import parse_receipt
         parse_receipt(json.dumps(result), binding)
@@ -750,6 +818,12 @@ def _reconcile_terminal_observation(directory, state, dispatch, names):
                 raise ValueError("original Project claim and receipt differ or remain provisional")
         elif result_kind != "readback":
             raise ValueError("original Project claim is unresolved")
+    if (result_kind == "producer" and dispatch["binding"].get("schema") == 4
+            and "result_representation" not in result
+            and set(result["result"]) == _EARLY_REQUEST_ERROR_FIELDS
+            and observation != {"schema": _DIRECT_OBSERVATION,
+                                "command_id": dispatch["command_id"], "status": "Success"}):
+        raise ValueError("early request-error lacks original successful transport observation")
     # Check all optional inspection triplets before assigning terminal eligibility.
     _check_project_inspections(directory, names, dispatch,
                                result if result_kind == "readback" else None, observation)
