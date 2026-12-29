@@ -566,6 +566,10 @@ def _verified_early_request_error(result, dispatch, completion):
             or remote["arguments"] != {"mode": "image",
                 "targets": ["libpng-final", "freetype-final", "fontconfig-final"]}):
         raise ValueError("unrecognized legacy producer summary")
+    # The early sender authenticated the exact frozen request template, not
+    # merely two matching digest claims in separately sealed envelopes.
+    if hashlib.sha256(protocol.canonical_bytes(remote)).hexdigest() != dispatch["binding"]["remote_request_sha256"]:
+        raise ValueError("early request-error frozen request template digest differs")
     failure = observed["failure"]
     if (not isinstance(failure, dict) or set(failure) != {"type", "reason"}
             or any(type(failure[k]) is not str or not failure[k] for k in ("type", "reason"))):
