@@ -632,6 +632,27 @@ def test_early_request_error_refuses_other_bound_request_template(tmp_path):
     _assert_blocked(tmp_path, directory)
 
 
+def test_early_request_error_refuses_conflicting_frozen_template_digest(tmp_path):
+    directory, dispatch, full = _early_request_error_fixture(tmp_path)
+    binding = dispatch["binding"]
+    authentic_digest = hashlib.sha256(protocol.canonical_bytes(binding["remote_request"])).hexdigest()
+    assert binding["remote_request_sha256"] == authentic_digest
+    # Preserve the exact original template and raw result. Reseal both
+    # containing envelopes normally around the same contradictory claim.
+    binding["remote_request_sha256"] = "0" * 64
+    assert binding["remote_request_sha256"] != authentic_digest
+    binding, digest = ledger._detached_json(binding, "contradictory binding")
+    dispatch.update(binding=binding, binding_sha256=digest)
+    save(directory / "dispatch.json", dispatch)
+    receipt = _early_request_error_receipt(dispatch, full)
+    assert receipt["remote_request_sha256"] == binding["remote_request_sha256"]
+    raw = json.dumps(full, sort_keys=True, separators=(",", ":")).encode()
+    assert receipt["result_bytes"] == len(raw) == 729
+    assert receipt["result_sha256"] == hashlib.sha256(raw).hexdigest()
+    _result(directory, receipt, completion="completed")
+    _assert_blocked(tmp_path, directory)
+
+
 @pytest.mark.parametrize("status", [None, "InProgress", "Failed"])
 def test_early_request_error_requires_original_success_observation(tmp_path, status):
     directory, dispatch, full = _early_request_error_fixture(tmp_path)
