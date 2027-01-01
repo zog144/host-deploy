@@ -48,7 +48,9 @@ states (when available) and a classification:
 - `active`: prepared or nonterminal execution; refuse retirement.
 - `uncertain`: unsupported history or insufficient/conflicting execution
   evidence; refuse retirement and return the diagnostic for further review.
-- `obsolete`: exact verified retirement already published.
+- `obsolete`: exact verified ordinary retirement already published.
+- `retired_outcome_unknown`: verified explicit missing-receipt retirement;
+  original running state and unknown remote outcome remain unchanged.
 
 Unknown schema fields are counted, not printed; request arguments, remote
 results, origin values and secrets are not emitted. Original evidence remains
@@ -102,6 +104,109 @@ commands. A genuinely uncertain or unsupported native record must be reviewed
 with its retained evidence; it cannot be suppressed by a force option.
 
 An already-submitted historical Project with unresolved producer status
-remains a restart blocker. Neither an old CommandId, a successful earlier
+remains a restart blocker unless the distinct, explicit missing-receipt
+disposition below is independently authorized and verified. Neither an old CommandId, a successful earlier
 inspection command, nor a review reference alone supplies terminal producer
-evidence. No administrative force-retire or automatic replay is provided.
+evidence. No general administrative force-retire or automatic replay is provided.
+
+
+## Submitted SSM dispatch retirement with unknown remote outcome
+
+This distinct disposition is for a permanently abandoned submitted dispatch,
+not for resolving a command which may still be running. It never changes the
+original completion state to completed, failure, cancelled or released.
+`InvocationDoesNotExist` alone is not sufficient: it can also occur before an
+invocation becomes visible. Use the same exclusive authorized administrator
+window above, with the consumer stopped, all direct writers excluded and queue
+submission disabled. Independently confirm the exact bound AWS account, region,
+instance and CommandId, that the invocation is unavailable (not access denied,
+a network error or the wrong target), that the old target is stopped/terminated,
+and that the identified pipeline was observed released. Retain the reviewed
+private evidence at durable references. The operator explicitly accepts closing
+this request permanently without establishing the command's remote outcome.
+A still-operating target or unrelated/incomplete evidence is not eligible.
+
+Read-only preparation:
+
+```sh
+host-deploy-gateway --state-directory "$STATE" historical-inspect "$REQUEST_ID"
+host-deploy-gateway dispatch-retire-missing-receipt --help
+```
+
+Require active, accepted/admitted/submitted/running history, the original
+recorded SSM CommandId and matching binding. Inspect retained dispatch under the
+writer fence; no mutable dispatch-observe is needed. Use exact evidence SHA-256
+from historical-inspect. This covers direct pipeline inspect/resume/cancel with
+no retained result and the recognized PR64 submitted historical Fonts shape
+with the original pending claim and exactly one bound prior protected inspection.
+It refuses generic stages, unresolved additional inspection/send intents,
+unrecognized records, terminal receipts, and existing reconciled/retired
+requests (except exact idempotent retries of this decision). Do not discard a
+prior pending observation or claim to make the operation eligible.
+
+In a private new file prepare a bounded operator observation, using actual exact
+values from the reviewed evidence (placeholders below must be replaced):
+
+```json
+{
+  "schema": "host-deploy-ssm-receipt-unavailable-evidence-v1",
+  "request_id": "REQUEST_ID",
+  "command_id": "ORIGINAL_SSM_COMMAND_ID",
+  "target": {
+    "account_id": "BOUND_AWS_ACCOUNT",
+    "region": "BOUND_AWS_REGION",
+    "instance_id": "BOUND_COMPILER_INSTANCE"
+  },
+  "observed_at": "YYYY-MM-DDTHH:MM:SSZ",
+  "ssm_status": "InvocationDoesNotExist",
+  "ssm_reference": "private-review/missing-receipt",
+  "target_state": "stopped",
+  "target_reference": "private-review/target-state",
+  "pipeline": {
+    "pipeline_id": "BOUND_PIPELINE_ID",
+    "status": "released",
+    "released": true,
+    "reference": "private-review/pipeline"
+  }
+}
+```
+
+The references must identify existing independently reviewed observations.
+`observed_at` is the capture time of the reviewed evidence set, at or after
+the original submission and the retained observation. Use UTC RFC3339; do not
+invent evidence or dates. `target_state` may also be `terminated`. The
+observation is an operator attestation, **not** an authenticated provider result;
+the CLI validates its exact bytes and binding, does not contact AWS or certify
+truth of the external observations. No credentials, stdout, stderr or secrets
+belong in this file, reason or reference. Keep these in authorized custody.
+
+Independently select the exact raw SHA-256 of the observation file and the
+historical evidence digest. Under the same exclusive window:
+
+```sh
+host-deploy-gateway --state-directory "$STATE" dispatch-retire-missing-receipt "$REQUEST_ID" \
+  --command-id "$ORIGINAL_SSM_COMMAND_ID" \
+  --evidence-sha256 "$EVIDENCE_SHA256" \
+  --observation-file "$OBSERVATION_FILE" --observation-sha256 "$OBSERVATION_SHA256" \
+  --review-reference "$REVIEW_REFERENCE" \
+  --reason "$NONSECRET_OPERATOR_REASON" --confirm-unknown-outcome
+```
+
+A successful command publishes one schema-2 retirement tombstone with disposition
+`remote_outcome_unknown`, the original binding digest and CommandId, operator
+UID, reason, review reference, original evidence digest, exact observation bytes
+and digest. No execution evidence is replaced; the original `running` state
+is intentionally retained. The receipt is revalidated before every startup
+exclusion, and the existing request lock refuses the retired identity even on
+duplicate delivery or explicit dispatch-submit. Historical inspection reports
+`retired_outcome_unknown`; summary counts it in `retired_requests` and
+`retired_unknown_outcome_requests`. Neither field represents successful
+compilation or authoritative release. No other request is selected.
+
+On interrupted publication, keep the writer fence, retry with exact same
+arguments, evidence and operator account. A concurrent dispatcher refuses;
+a competing decision or altered evidence refuses. Do not edit the original
+record or tombstone, remove it to restore admission, replay the command, or
+restart an older interpreter which cannot verify schema-2 receipts. Inspect the
+exact result and all remaining requests before separately authorized service
+restart. There is no change to SSM, SSH, Project, grants, or compiler files.

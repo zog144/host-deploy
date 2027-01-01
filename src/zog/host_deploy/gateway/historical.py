@@ -997,7 +997,11 @@ def verified_retirement(root, request_id):
     path = retirement_path(root, request_id)
     if not has_retirement(root, request_id):
         return None
+
     receipt = _json(path)
+    if isinstance(receipt, dict) and type(receipt.get("schema")) is int and receipt["schema"] == 2:
+        from .missing_receipt import verify
+        return verify(root, request_id, receipt, _observe(root, request_id))
     if (not isinstance(receipt, dict) or set(receipt) != {
         "schema", "request_id", "evidence_sha256", "review_reference", "retired_at",
         "disposition", "prior_classification"
@@ -1024,7 +1028,7 @@ def inspect(root, request_id=None):
         row = _observe(root, rid)
         receipt = verified_retirement(root, rid)
         if receipt is not None:
-            row["classification"] = "obsolete"
+            row["classification"] = ("retired_outcome_unknown" if receipt["schema"] == 2 else "obsolete")
             row["retirement"] = receipt
         output.append(row)
     return output
@@ -1060,7 +1064,7 @@ def retire(root, request_id, *, evidence_sha256, review_reference, confirm_obsol
                 raise ValueError("historical evidence changed since review")
             existing = verified_retirement(root, request_id)
             if existing:
-                if existing["review_reference"] != review_reference:
+                if existing["schema"] != 1 or existing["review_reference"] != review_reference:
                     raise ValueError("retirement already bound to another review")
                 _fsync_directory(root / "retired-requests")
                 return existing
