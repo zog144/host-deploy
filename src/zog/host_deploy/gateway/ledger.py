@@ -1037,13 +1037,17 @@ def summary(root):
     states = {}
     count = 0
     retired = 0
+    retired_unknown = 0
     if requests.exists():
         for path in requests.iterdir():
             if not path.is_dir() or not _HEX_32.fullmatch(path.name):
                 continue
             try:
-                if verified_retirement(root, path.name) is not None:
+                receipt = verified_retirement(root, path.name)
+                if receipt is not None:
                     retired += 1
+                    if receipt["disposition"] == "remote_outcome_unknown":
+                        retired_unknown += 1
                     continue
                 state = validate_state(json.loads((path / "state.json").read_text()))
             except (OSError, ValueError, RequestProtocolError):
@@ -1064,4 +1068,6 @@ def summary(root):
     result = {"requests": count, "states": states, "failure_evidence": failure_count}
     if retired:
         result["retired_requests"] = retired
+    if retired_unknown:
+        result["retired_unknown_outcome_requests"] = retired_unknown
     return result

@@ -423,6 +423,21 @@ def main(argv=None):
     retirement.add_argument("--confirm-obsolete", required=True, action="store_true",
                             help="Confirm no outstanding operation after independent owner review")
 
+    missing = commands.add_parser("dispatch-retire-missing-receipt",
+        help="Retire one submitted SSM dispatch with unavailable receipt; remote outcome remains unknown")
+    missing.add_argument("request_id")
+    missing.add_argument("--command-id", required=True)
+    missing.add_argument("--evidence-sha256", required=True,
+                         help="Exact historical-inspect evidence digest")
+    missing.add_argument("--observation-file", required=True,
+                         help="Private reviewed missing-receipt and stopped-target evidence JSON")
+    missing.add_argument("--observation-sha256", required=True,
+                         help="Exact raw SHA-256 of observation-file")
+    missing.add_argument("--review-reference", required=True)
+    missing.add_argument("--reason", required=True)
+    missing.add_argument("--confirm-unknown-outcome", required=True, action="store_true",
+                         help="Confirm permanent exclusion without claiming a remote result")
+
     project_plan = commands.add_parser("historical-project-prepare",
         help="Read-only preparation of the fixed historical Project observation")
     project_plan.add_argument("request_id")
@@ -442,6 +457,18 @@ def main(argv=None):
     arguments = parser.parse_args(argv)
     state_directory = Path(arguments.state_directory)
     if dispatch_cli(arguments, state_directory):
+        return
+
+    if arguments.command == "dispatch-retire-missing-receipt":
+        from .missing_receipt import read_observation, retire
+        print(json.dumps(retire(
+            state_directory, arguments.request_id,
+            command_id=arguments.command_id, evidence_sha256=arguments.evidence_sha256,
+            observation_json=read_observation(arguments.observation_file),
+            observation_sha256=arguments.observation_sha256,
+            review_reference=arguments.review_reference, reason=arguments.reason,
+            confirm_unknown=arguments.confirm_unknown_outcome,
+        ), sort_keys=True))
         return
 
     if arguments.command == "historical-project-prepare":

@@ -1,9 +1,9 @@
 name: Historical Project release reconciliation
 on:
   pull_request:
-    branches: [registry-ssh-historical-integration, registry-historical-project-release]
+    branches: [registry-ssh-historical-integration, registry-historical-project-release, registry-historical-early-request-error]
   push:
-    branches: [registry-historical-project-release, registry-historical-early-request-error]
+    branches: [registry-historical-project-release, registry-historical-early-request-error, registry-historical-missing-receipt]
 permissions:
   contents: read
 jobs:
@@ -22,7 +22,7 @@ jobs:
       # boundary; run the same selected public source suite on this exact tip.
       - run: python -m pip install 'pytest>=8,<10'
       - name: Historical reconciliation and registry custody
-        run: python -m pytest -q tests/test_gateway_historical_reconciliation.py tests/test_gateway_historical_project.py tests/test_registry_operator_commands.py
+        run: python -m pytest -q tests/test_gateway_historical_reconciliation.py tests/test_gateway_historical_project.py tests/test_gateway_missing_receipt.py tests/test_registry_operator_commands.py
       - name: Existing public source verification
         run: python -m pytest -q tests/test_gateway_workflow_permissions.py tests/test_gateway_configuration.py tests/test_gateway_protocol.py tests/test_gateway_task_catalogue.py tests/test_gateway_dispatch.py tests/test_gateway_generic_pipeline.py tests/test_gateway_generic_consumer.py tests/test_gateway_generic_reporting.py tests/test_gateway_reviewed_supervisor.py tests/test_gateway_github.py tests/test_certificate_renewal.py tests/test_public_companion_review.py tests/test_beacon_payload.py tests/test_beacon_activation.py tests/test_station.py tests/test_public_packaging_metadata.py tests/test_public_publisher_selection.py
       - name: Installed wheel over isolated loopback SSH and systemd
