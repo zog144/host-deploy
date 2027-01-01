@@ -7,7 +7,7 @@ from zog.host_deploy import image_build_lanes as lanes
 from zog.host_deploy.workspace import initialize
 
 
-def spec(name="rebuild-oct1", root=None, memory=2_000_000_000, disk=10_000_000_000, observed=None):
+def spec(name="rebuild-oct1", root=None, memory=2_000_000_000, disk=10_000_000_000, observed=None, **controller_overrides):
     return lanes.specification(
         name,
         source_repository="zog144/image-build",
@@ -24,6 +24,7 @@ def spec(name="rebuild-oct1", root=None, memory=2_000_000_000, disk=10_000_000_0
         execution_group_id=1001,
         project_root=root,
         observed_state_dir=observed,
+        **controller_overrides,
     )
 
 
@@ -43,6 +44,29 @@ def test_prepare_is_idempotent_and_binds_exact_source(tmp_path):
     changed["source_revision"] = "c" * 40
     with pytest.raises(ValueError, match="different inputs"):
         lanes.prepare(root, changed)
+
+
+def test_new_lane_transport_default_preserves_finite_execution_policy():
+    specification = spec()
+    controller = lanes._controller(specification)
+    assert controller["transport_timeout_seconds"] == 180
+    assert controller["startup_timeout_seconds"] == 30
+    assert controller["execution_timeout_seconds"] == 3600
+    assert controller["termination_grace_seconds"] == 10
+    assert controller["wait_timeout_seconds"] == 0
+
+
+@pytest.mark.parametrize("selected_timeout", [15, 45])
+def test_prepared_lane_preserves_explicit_transport_timeout(tmp_path, selected_timeout):
+    root = workspace(tmp_path)
+    selected = spec(transport_timeout_seconds=selected_timeout)
+    record = lanes.prepare(root, selected)
+    assert lanes.prepare(root, selected) == record
+    with pytest.raises(ValueError, match="different inputs"):
+        lanes.prepare(root, spec())
+    retained = lanes.inspect(root, selected["lane"])
+    assert retained == record
+    assert lanes._controller(retained["specification"])["transport_timeout_seconds"] == selected_timeout
 
 
 def test_project_basename_is_lane_identity(tmp_path):
@@ -155,6 +179,7 @@ def test_activate_admission_and_controller_policy_without_aws(tmp_path, monkeypa
     assert active["state"] == "active"
     controller = json.loads(uploads[active["controller_config"]])
     assert controller["project_root"].endswith("/rebuild-oct1")
+    assert controller["transport_timeout_seconds"] == 180
     assert controller["resource_limits"]["cpu-weight"] == 50
     assert controller["resource_limits"]["memory-maximum-bytes"] == 2_000_000_000
     assert controller["resource_limits"]["thread-count-maximum"] == 64

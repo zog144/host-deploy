@@ -60,6 +60,20 @@ Activation checks active lane memory/disk reservations against the observed host
 creates the project/state/source directories and installs a nonsecret controller
 configuration. It does not fetch source or start a compiler.
 
+New specifications constructed by `image_build_lanes.specification()` default
+to a 180-second `transport_timeout_seconds` allowance for controller requests,
+including shared compilation integrations. This does not change finite job
+startup, execution, termination or wait limits, or override a shorter enclosing
+operation budget. An explicitly selected transport value remains authoritative;
+retained lane specifications are not migrated or overwritten.
+
+For independently selected local compiler controller configurations, explicitly
+select `"transport_timeout_seconds": 180` when the longer allowance is required.
+The lane default does not change those configurations or their protected digest
+bindings. Use the existing protected installation selection and same-custody
+reapproval procedure rather than modifying an active file or selector in place.
+Do not replay a timed-out integration without first reconciling its durable result.
+
 Inspect or retire admission:
 
 ```sh

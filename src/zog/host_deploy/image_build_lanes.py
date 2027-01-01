@@ -217,7 +217,7 @@ def specification(
     execution_timeout_seconds=3600,
     termination_grace_seconds=10,
     wait_timeout_seconds=0,
-    transport_timeout_seconds=45,
+    transport_timeout_seconds=180,
     observed_state_dir=None,
     python_executable=None,
 ):
