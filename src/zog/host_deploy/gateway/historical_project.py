@@ -73,8 +73,8 @@ def _state(directory, rid):
     return value
 
 
-def _original(directory, state, files):
-    """Restrict to the actual historical submitted Fonts contract and prior claim."""
+def _original_claim(directory, state, files):
+    """Validate the unchanged submitted Fonts contract and pending claim."""
     from .ledger import _validate_dispatch_record, _detached_json
     rid = state["request_id"]
     request = state["request"]
@@ -142,6 +142,16 @@ def _original(directory, state, files):
     original = h._project_claim(claim, dispatch)
     _require(original["status"] == "pending" and original["pipeline_id"] is not None,
              "original producer is not the identified pending pipeline")
+    _require({name for name in local if name.startswith("project-inspection-")} ==
+             {"project-inspection-0001." + kind + ".json" for kind in ("intent", "command", "done")},
+             "original single protected inspection journal is missing or has unresolved additional inspections")
+    return dispatch, original, names
+
+
+def _original(directory, state, files):
+    """Additionally validate the original observation bytes and inspection."""
+    dispatch, original, names = _original_claim(directory, state, files)
+    rid, target = state["request_id"], dispatch["binding"]["target"]
     envelope = h._json(directory / "dispatch-observation.json")
     _exact(envelope, {"schema", "request_id", "command_id", "observed_at", "observation"},
            "prior Project observation envelope differs")
@@ -164,9 +174,6 @@ def _original(directory, state, files):
     _require(producer["status"] == "pending" and producer["uncertainty"] is True
              and producer["pipeline_id"] == original["pipeline_id"],
              "prior Project evidence is not the same pending operation")
-    _require({name for name in local if name.startswith("project-inspection-")} ==
-             {"project-inspection-0001." + kind + ".json" for kind in ("intent", "command", "done")},
-             "original single protected inspection journal is missing or has unresolved additional inspections")
     h._check_project_inspections(directory, names, dispatch,
         {"pipeline_id": original["pipeline_id"],
          "inspection_command_id": prior["inspection_command_id"]}, prior)
@@ -313,7 +320,16 @@ def _release_report(value, dispatch, original, attempt_ids):
 
 def _verify_receipt(receipt, directory, state, base, base_digest):
     dispatch, original, prior, observed_at = _original(directory, state, base)
-    rid = state["request_id"]
+    result = _verify_bound_receipt(receipt, dispatch, original, prior, base_digest)
+    _require(_time(receipt["previous"]["ExecutionEndDateTime"]) <= _time(observed_at)
+             < _time(receipt["newer"]["ExecutionStartDateTime"]),
+             "new inspection is not a later authenticated readback")
+    return result
+
+
+def _verify_bound_receipt(receipt, dispatch, original, prior, base_digest):
+    """Shared report checks, not a standalone current release verifier."""
+    rid = dispatch["request_id"]
     target = dispatch["binding"]["target"]
     _exact(receipt, {"schema", "request_id", "original_command_id", "binding_sha256",
                      "base_evidence_sha256", "target", "review_reference", "recorded_at",
@@ -339,9 +355,7 @@ def _verify_receipt(receipt, directory, state, base, base_digest):
     old = _invocation(receipt["previous"], old_id, target["instance_id"])
     new = _invocation(newer, new_id, target["instance_id"])
     _require(old == receipt["previous"] and new == newer
-             and _time(old["ExecutionEndDateTime"]) <= _time(observed_at)
              and _time(new["ExecutionEndDateTime"]) <= _time(receipt["recorded_at"])
-             and _time(new["ExecutionStartDateTime"]) > _time(observed_at)
              and _time(new["ExecutionStartDateTime"]) > _time(old["ExecutionEndDateTime"]),
              "new inspection is not a later authenticated readback")
     old_report = _read_report(old["StandardOutputContent"])

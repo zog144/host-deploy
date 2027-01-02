@@ -438,6 +438,23 @@ def main(argv=None):
     missing.add_argument("--confirm-unknown-outcome", required=True, action="store_true",
                          help="Confirm permanent exclusion without claiming a remote result")
 
+    successor = commands.add_parser("dispatch-supersede-retirement",
+        help="Preserve a verified predecessor retirement after a later unavailable SSM observation")
+    successor.add_argument("request_id")
+    successor.add_argument("--command-id", required=True)
+    successor.add_argument("--evidence-sha256", required=True, help="Exact current evidence digest")
+    successor.add_argument("--predecessor-marker-sha256", required=True)
+    successor.add_argument("--predecessor-evidence-sha256", required=True)
+    successor.add_argument("--predecessor-manifest-file", required=True,
+                           help="Complete original historical-inspect evidence array")
+    successor.add_argument("--observation-file", required=True, help="Private reviewed evidence JSON")
+    successor.add_argument("--observation-sha256", required=True)
+    successor.add_argument("--review-reference", required=True)
+    successor.add_argument("--reason", required=True)
+    successor.add_argument("--confirm-unknown-outcome", required=True, action="store_true")
+    successor.add_argument("--dry-run", action="store_true",
+                           help="Read-only verification; no receipt or lock creation")
+
     project_plan = commands.add_parser("historical-project-prepare",
         help="Read-only preparation of the fixed historical Project observation")
     project_plan.add_argument("request_id")
@@ -468,6 +485,22 @@ def main(argv=None):
             observation_sha256=arguments.observation_sha256,
             review_reference=arguments.review_reference, reason=arguments.reason,
             confirm_unknown=arguments.confirm_unknown_outcome,
+        ), sort_keys=True))
+        return
+
+    if arguments.command == "dispatch-supersede-retirement":
+        from .retirement_supersession import read_manifest, supersede
+        from .missing_receipt import read_observation
+        print(json.dumps(supersede(
+            state_directory, arguments.request_id, command_id=arguments.command_id,
+            evidence_sha256=arguments.evidence_sha256,
+            predecessor_marker_sha256=arguments.predecessor_marker_sha256,
+            predecessor_evidence_sha256=arguments.predecessor_evidence_sha256,
+            predecessor_manifest=read_manifest(arguments.predecessor_manifest_file),
+            observation_json=read_observation(arguments.observation_file),
+            observation_sha256=arguments.observation_sha256,
+            review_reference=arguments.review_reference, reason=arguments.reason,
+            confirm_unknown=arguments.confirm_unknown_outcome, dry_run=arguments.dry_run,
         ), sort_keys=True))
         return
 

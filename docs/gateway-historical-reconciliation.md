@@ -49,7 +49,8 @@ states (when available) and a classification:
 - `uncertain`: unsupported history or insufficient/conflicting execution
   evidence; refuse retirement and return the diagnostic for further review.
 - `obsolete`: exact verified ordinary retirement already published.
-- `retired_outcome_unknown`: verified explicit missing-receipt retirement;
+- `retired_outcome_unknown`: verified explicit missing-receipt retirement or
+  verified supersession of a previous retirement;
   original running state and unknown remote outcome remain unchanged.
 
 Unknown schema fields are counted, not printed; request arguments, remote
@@ -210,3 +211,85 @@ record or tombstone, remove it to restore admission, replay the command, or
 restart an older interpreter which cannot verify schema-2 receipts. Inspect the
 exact result and all remaining requests before separately authorized service
 restart. There is no change to SSM, SSH, Project, grants, or compiler files.
+
+### Supersede a stale prior PR80 retirement after a missing invocation
+
+Use this **only** for the historical submitted Fonts request contract with a
+verified former schema-1 `completed/obsolete` marker, an unchanged retained
+PR80 release-reconciliation receipt, and exactly one later replacement of
+`dispatch-observation.json` with the original CommandId's
+`{"status":"InvocationDoesNotExist"}` envelope. This is not general repair of
+a corrupted ledger. It does not claim a terminal remote outcome or reuse the
+prior release as proof of successful compilation.
+
+Keep the service stopped, enforce exclusive custody of the canonical state,
+and select the independently accepted interpreter that supports
+`dispatch-supersede-retirement`. Do not run legacy writers, queue consumers,
+dispatch-observe, submit, or reconciliation against this state during review.
+Preserve the entire current state and original marker. Obtain the complete
+ordered predecessor evidence array from authentic pre-retirement inspection
+output. Save the array alone as JSON in a private file outside Gateway state.
+Recompute its canonical digest using the same algorithm as historical-inspect
+(sort keys, compact separators, ASCII JSON). Compare to the exact original
+marker. Examine the complete current manifest under the writer fence. If it
+cannot be obtained through ordinary historical-inspect because the stale marker
+refuses, use the installed read-only snapshot (no AWS call):
+
+```sh
+python - "$STATE" "$REQUEST_ID" <<'PY'
+import json, sys
+from zog.host_deploy.gateway.historical import _snapshot
+_, evidence, digest = _snapshot(sys.argv[1], sys.argv[2])
+print(json.dumps({"evidence_sha256": digest, "evidence": evidence}, sort_keys=True))
+PY
+```
+
+Use the already reviewed missing-invocation, stopped-target and released-pipeline
+operator observation format above. In addition, independently verify the later
+retained observation was recorded after the marker, and preserve its source
+reference. The predecessor body might have been overwritten historically; do
+not synthesize it. The full predecessor manifest must match its original
+marker, and the unchanged PR80 release receipt must bind the predecessor base
+manifest. The original normal release verifier still requires the original
+observation; this operation verifies the preserved reports and triplet against
+the digest-anchored predecessor and does not assert that missing body was read.
+
+With the complete predecessor file, reviewed observation file and exact digests:
+
+```sh
+host-deploy-gateway --state-directory "$STATE" dispatch-supersede-retirement "$REQUEST_ID" \
+  --command-id "$ORIGINAL_SSM_COMMAND_ID" \
+  --predecessor-marker-sha256 "$ORIGINAL_MARKER_SHA256" \
+  --predecessor-evidence-sha256 "$PREDECESSOR_EVIDENCE_SHA256" \
+  --predecessor-manifest-file "$PREDECESSOR_MANIFEST_FILE" \
+  --evidence-sha256 "$CURRENT_EVIDENCE_SHA256" \
+  --observation-file "$OBSERVATION_FILE" --observation-sha256 "$OBSERVATION_SHA256" \
+  --review-reference "$REVIEW_REFERENCE" --reason "$NONSECRET_OPERATOR_REASON" \
+  --confirm-unknown-outcome --dry-run
+```
+
+Review the read-only response; schema 1 means the original marker still
+verifies and no supersession is necessary. Schema 3 is the candidate
+unknown-outcome supersession (the preview timestamp is not a persisted
+decision). Any refusal is a HOLD, not authorization to edit the ledger.
+After independent approval, under the same writer fence and operator identity,
+repeat the exact command without `--dry-run`. It atomically publishes only
+`retirement-supersessions/REQUEST_ID.json`, retaining the original marker in
+`retired-requests`, both evidence digests, full predecessor manifest, bound
+dispatch identity, verified operator inputs and decision. It never replaces
+request/execution bytes or the prior release receipt. Existing valid markers are
+unchanged. A repeat with identical inputs returns the persisted receipt; any
+competing decision refuses. An interrupted write may be retried only with the
+same inputs and fence; a staging file alone cannot permit startup.
+
+Run `historical-inspect REQUEST_ID` and then all-request `historical-inspect`
+using the same state directory. The selected request must be
+`retired_outcome_unknown` while its original completion remains `running`;
+the authenticated predecessor marker and exact current evidence must be
+revalidated on startup. An orphan, altered receipt, marker or any changed
+measured evidence refuses startup; both retirement identities fence replay,
+including duplicate acceptance, dispatch submission and observation. The active
+request set and summary must exclude the reconciled request, not the original
+execution record. Inspect other requests independently. Restart only with
+separate owner authorization and the exact accepted supporting interpreter;
+never roll back to a legacy interpreter while the supersession is needed.

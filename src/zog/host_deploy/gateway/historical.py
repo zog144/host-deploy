@@ -88,9 +88,14 @@ def retirement_path(root, request_id):
     return _directory(root, "retired-requests") / (_identity(request_id) + ".json")
 
 
+def supersession_path(root, request_id):
+    return _directory(root, "retirement-supersessions") / (_identity(request_id) + ".json")
+
+
 def has_retirement(root, request_id):
-    path = retirement_path(root, request_id)
-    return path.exists() or path.is_symlink()
+    # A missing predecessor must not make a superseded identity executable.
+    return any(path.exists() or path.is_symlink() for path in (
+        retirement_path(root, request_id), supersession_path(root, request_id)))
 
 
 def request_ids(root, *, strict=False):
@@ -114,6 +119,15 @@ def request_ids(root, *, strict=False):
             if (not path.name.endswith(".json") or path.stem not in ids
                     or path.is_symlink() or not path.is_file()):
                 raise ValueError("invalid or orphaned gateway retirement receipt")
+    supersessions = _directory(root, "retirement-supersessions")
+    if supersessions.exists():
+        for path in supersessions.iterdir():
+            if path.name.startswith("."):
+                continue
+            if (not path.name.endswith(".json") or path.stem not in ids
+                    or path.is_symlink() or not path.is_file()
+                    or not retirement_path(root, path.stem).is_file()):
+                raise ValueError("invalid or orphaned gateway retirement supersession")
     # Reconciliation receipts are independent of retirement tombstones.
     # A staged write is not authoritative; canonical orphan receipts refuse.
     releases = _directory(root, "historical-project-releases")
@@ -998,6 +1012,10 @@ def verified_retirement(root, request_id):
     if not has_retirement(root, request_id):
         return None
 
+    successor = supersession_path(root, request_id)
+    if successor.exists() or successor.is_symlink():
+        from .retirement_supersession import verify
+        return verify(root, request_id)
     receipt = _json(path)
     if isinstance(receipt, dict) and type(receipt.get("schema")) is int and receipt["schema"] == 2:
         from .missing_receipt import verify
@@ -1028,7 +1046,7 @@ def inspect(root, request_id=None):
         row = _observe(root, rid)
         receipt = verified_retirement(root, rid)
         if receipt is not None:
-            row["classification"] = ("retired_outcome_unknown" if receipt["schema"] == 2 else "obsolete")
+            row["classification"] = ("retired_outcome_unknown" if receipt["disposition"] == "remote_outcome_unknown" else "obsolete")
             row["retirement"] = receipt
         output.append(row)
     return output
